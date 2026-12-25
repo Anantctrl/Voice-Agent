@@ -21,7 +21,9 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
 import logging
+import re
 import time
 from collections import deque
 from collections.abc import Awaitable, Callable
@@ -44,6 +46,38 @@ STOPWORDS = frozenset({
     "for", "on", "are", "was", "be", "as", "at", "or", "by", "with", "from",
     "you", "we", "they", "he", "she", "i", "me", "my", "your", "our",
 })
+
+_DIGIT_ALPHA_SPLIT_RE = re.compile(r"(?<=\d)(?=[a-z])|(?<=[a-z])(?=\d)")
+_NON_ALNUM_RE = re.compile(r"[^a-z0-9 ]+")
+
+
+@functools.lru_cache(maxsize=4096)
+def _cached_stem_match(short: str, long: str) -> bool:
+    """Cached longest-common-substring match (>= 80% of `short`)."""
+    best, ls = 0, len(short)
+    for i in range(ls):
+        if ls - i <= best:
+            break
+        for j in range(i + best + 1, ls + 1):
+            if short[i:j] in long:
+                best = j - i
+                if best == ls:
+                    return True
+            else:
+                break
+    return best / ls >= 0.8
+
+
+def _contains_subseq(haystack: list[str], needle: list[str]) -> bool:
+    """True when `needle` appears as a contiguous word sequence in `haystack`."""
+    n = len(needle)
+    if n == 0 or n > len(haystack):
+        return False
+    first = needle[0]
+    for i in range(len(haystack) - n + 1):
+        if haystack[i] == first and haystack[i:i + n] == needle:
+            return True
+    return False
 
 
 class VoiceSessionCoordinator:
@@ -138,6 +172,7 @@ class VoiceSessionCoordinator:
         self.session_id = new_session_id()
         self.metrics = Metrics()
         self._pending_trace: dict | None = None
+        self._turn_traces: dict[int, dict] = {}
         self.active_tasks: set[asyncio.Task] = set()
         self._ingest_task: asyncio.Task | None = None
         self._running = False
@@ -195,10 +230,14 @@ class VoiceSessionCoordinator:
         Guards (each one exists because its absence caused a real failure):
         - onset blanking: nothing fires in the first barge_in_blank_s of a
           playback episode (echo onset == user onset acoustically);
+        - cooldown: ignore back-to-back triggers within barge_in_cooldown_s;
         - calibration lock: the fast path needs >= 8 adapted echo frames;
         - hysteresis: strict > with x1.05 (float-equality self-triggers).
         """
         if episode_age_s < self.barge_in_blank_s:
+            return None
+        if (self._last_barge_ts is not None
+                and (time.monotonic() - self._last_barge_ts) < self.barge_in_cooldown_s):
             return None
         fast_thr, sust_thr = self._barge_thresholds(play_rms)
         if (streak >= self.barge_in_fast_frames
@@ -237,9 +276,11 @@ class VoiceSessionCoordinator:
         except TypeError:
             # Back-compat if a device-bound start_with_devices is needed.
             self.audio.start(loop)
-        # Wire STT callback BEFORE connect so no turn is lost.
-        with contextlib.suppress(Exception):
-            self.stt.on_turn_complete = self.on_turn_complete  # type: ignore
+        # Wire STT callback BEFORE connect only when the caller didn't supply one,
+        # so custom wrappers (e.g. from main.py) are preserved.
+        if getattr(self.stt, "on_turn_complete", None) is None:
+            with contextlib.suppress(Exception):
+                self.stt.on_turn_complete = self.on_turn_complete  # type: ignore
         self._running = True
         self._last_chunk_ts = time.monotonic()
         # Consumers first: frames arriving during connect must be drained at
@@ -311,6 +352,10 @@ class VoiceSessionCoordinator:
         if callable(aclose):
             with contextlib.suppress(Exception):
                 await asyncio.wait_for(aclose(), 1.0)
+        llm_close = getattr(self.llm, "aclose", None)
+        if callable(llm_close):
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(llm_close(), 1.0)
         with contextlib.suppress(Exception):
             self.audio.stop()
 
@@ -437,31 +482,25 @@ class VoiceSessionCoordinator:
         if len(a) < 4 or len(b) < 4:
             return False
         short, long = (a, b) if len(a) <= len(b) else (b, a)
-        best, ls = 0, len(short)
-        for i in range(ls):
-            for j in range(i + 1, ls + 1):
-                if short[i:j] in long and j - i > best:
-                    best = j - i
-                    if best == ls:
-                        return True
-        return best / ls >= 0.8
+        return _cached_stem_match(short, long)
 
     @staticmethod
     def _is_echo_word(word: str, spoken: set[str]) -> bool:
         """Echo-word test with stem awareness: 'build'/'built' vs 'buildings'
         is echo, not a novel word."""
+        if word in spoken:
+            return True
         return any(VoiceSessionCoordinator._stem_match(word, s) for s in spoken)
 
     @staticmethod
     def _norm_words(s: str) -> list[str]:
-        import re
         s = s.lower()
         # Split attached numbers/letters ("8am" -> "8 am") and strip
         # punctuation ("block." -> "block") so STT/TTS formatting
         # differences don't hide the overlap.
-        s = re.sub(r"(?<=\d)(?=[a-z])|(?<=[a-z])(?=\d)", " ", s)
-        s = re.sub(r"[^a-z0-9 ]+", " ", s)
-        return " ".join(s.split()).split()
+        s = _DIGIT_ALPHA_SPLIT_RE.sub(" ", s)
+        s = _NON_ALNUM_RE.sub(" ", s)
+        return s.split()
 
     @staticmethod
     def _strip_echo_prefix(transcript: str, last_assistant: str) -> str:
@@ -481,8 +520,7 @@ class VoiceSessionCoordinator:
             return ""
         if not aw:
             return transcript.strip()
-        tj, aj = " ".join(tw), " ".join(aw)
-        if tj == aj or tj in aj:
+        if tw == aw or _contains_subseq(aw, tw):
             return ""
         best = 0
         for p in range(min(len(tw) - 1, len(aw)), 1, -1):
@@ -551,26 +589,23 @@ class VoiceSessionCoordinator:
         """
         tw = VoiceSessionCoordinator._norm_words(transcript)
         aw = VoiceSessionCoordinator._norm_words(last_assistant)
-        t, a = " ".join(tw), " ".join(aw)
-        if not t or not a:
+        if not tw or not aw:
             return False
-        if t == a or t in a or a in t:
+        if tw == aw or _contains_subseq(aw, tw) or _contains_subseq(tw, aw):
             return True
-        if not tw:
-            return False
         # Stem-aware overlap on content words only: fragments ("built") of
         # spoken words ("buildings") count as echo, not novelty — but bare
         # function words ("the") prove nothing either way and are excluded
         # from both sides, so short follow-ups ("include the LLM") are judged
         # on their content words alone.
         tw_c = [w for w in tw if w not in STOPWORDS]
-        aw_c = [w for w in aw if w not in STOPWORDS]
+        aw_c_set = {w for w in aw if w not in STOPWORDS}
         if not tw_c:
             return False
         hits = sum(1 for w in tw_c
-                   if any(VoiceSessionCoordinator._stem_match(w, a) for a in aw_c))
+                   if VoiceSessionCoordinator._is_echo_word(w, aw_c_set))
         overlap = hits / len(tw_c)
-        return overlap >= threshold and len(tw_c) <= max(12, len(aw_c))
+        return overlap >= threshold and len(tw_c) <= max(12, len(aw_c_set))
 
     def _trace(self, turn_id: int | None = None, **fields) -> None:
         try:
@@ -582,10 +617,16 @@ class VoiceSessionCoordinator:
                         if stats.get("enabled") else 0.0
                 except Exception:
                     fields.setdefault("echo_reduction_db", 0.0)
-            rec = build_turn_record(self.session_id,
-                                    self.state.turn_count if turn_id is None else turn_id,
-                                    **fields)
-            self._pending_trace = rec
+            tid = self.state.turn_count if turn_id is None else turn_id
+            rec = build_turn_record(self.session_id, tid, **fields)
+            if fields.get("committed"):
+                self._pending_trace = rec
+                self._turn_traces[tid] = rec
+                # Keep trace map bounded even if turns are cancelled abruptly.
+                while len(self._turn_traces) > 16:
+                    self._turn_traces.pop(next(iter(self._turn_traces)))
+            else:
+                self._pending_trace = rec
             self._dbg(f"[trace] {rec}")
         except Exception:
             pass
@@ -686,37 +727,50 @@ class VoiceSessionCoordinator:
         self._last_interim_words = []
         self.state.mark("T_turn_end", time.perf_counter())
         this_gen = self.state.generation_id
-        task = asyncio.create_task(self._execute_turn(text, this_gen), name=f"turn-{self.state.turn_count}")
+        this_turn = self.state.turn_count
+        task = asyncio.create_task(self._execute_turn(text, this_gen, this_turn),
+                                   name=f"turn-{this_turn}")
         self.active_tasks.add(task)
-        task.add_done_callback(lambda t: self.active_tasks.discard(t))
+        task.add_done_callback(self.active_tasks.discard)
 
-    async def _execute_turn(self, prompt: str, gen_id: int) -> None:
+    async def _execute_turn(self, prompt: str, gen_id: int,
+                            turn_id: int | None = None) -> None:
         chunker = AdaptiveClauseChunker()
         assistant_parts: list[str] = []
+        phrase_q: asyncio.Queue[str | None] = asyncio.Queue(maxsize=4)
         t_first_token: float | None = None
         t_first_audio: float | None = None
-        try:
-            async for token in self.llm.stream_response(prompt):
-                if gen_id != self.state.generation_id:
-                    return  # cancelled by barge-in
-                if t_first_token is None:
-                    t_first_token = time.perf_counter()
-                    self.state.mark("T_first_token", t_first_token)
-                phrases = chunker.push(token)
-                for phrase in phrases:
-                    assistant_parts.append(phrase)
-                    self.state.current_spoken = " ".join(assistant_parts)
-                    if "T_tts_start" not in self.state.t:
-                        self.state.mark("T_tts_start", time.perf_counter())
-                    played = await self._synthesize_and_play(phrase, gen_id)
-                    if t_first_audio is None and played:
-                        t_first_audio = time.perf_counter()
-                        self.state.mark("T_first_audio", t_first_audio)
+        active_turn_id = self.state.turn_count if turn_id is None else turn_id
+
+        async def _produce() -> None:
+            nonlocal t_first_token
+            try:
+                async for token in self.llm.stream_response(prompt):
+                    if gen_id != self.state.generation_id:
+                        return  # cancelled by barge-in
+                    if t_first_token is None:
+                        t_first_token = time.perf_counter()
+                        self.state.mark("T_first_token", t_first_token)
+                    for phrase in chunker.push(token):
+                        if gen_id != self.state.generation_id:
+                            return
+                        await phrase_q.put(phrase)
+                if "T_llm_done" not in self.state.t:
+                    self.state.mark("T_llm_done", time.perf_counter())
+                for phrase in chunker.flush():
                     if gen_id != self.state.generation_id:
                         return
-            if "T_llm_done" not in self.state.t:
-                self.state.mark("T_llm_done", time.perf_counter())
-            for phrase in chunker.flush():
+                    await phrase_q.put(phrase)
+            finally:
+                with contextlib.suppress(asyncio.QueueFull):
+                    phrase_q.put_nowait(None)
+
+        producer = asyncio.create_task(_produce(), name=f"llm-produce-{active_turn_id}")
+        try:
+            while True:
+                phrase = await phrase_q.get()
+                if phrase is None:
+                    break
                 if gen_id != self.state.generation_id:
                     return
                 assistant_parts.append(phrase)
@@ -727,11 +781,19 @@ class VoiceSessionCoordinator:
                 if t_first_audio is None and played:
                     t_first_audio = time.perf_counter()
                     self.state.mark("T_first_audio", t_first_audio)
+                if gen_id != self.state.generation_id:
+                    return
+            # Propagate any producer exception cleanly.
+            await producer
         except asyncio.CancelledError:
             pass
         except Exception as e:
             log.warning("turn failed: %s: %s", type(e).__name__, str(e)[:160], exc_info=True)
         finally:
+            if not producer.done():
+                producer.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await producer
             # Remember what was said even when the turn was interrupted: the
             # echo filter and the LLM history both need the partial text.
             spoken = " ".join(assistant_parts).strip()
@@ -762,11 +824,14 @@ class VoiceSessionCoordinator:
                     if end and aud and aud >= end:
                         ttfa_ms = (aud - end) * 1000.0
                         self.metrics.sample("ttfa_ms", ttfa_ms)
-                        if (self._pending_trace is not None
-                                and self._pending_trace.get("turn_id") == self.state.turn_count):
-                            self._pending_trace["ttfa_ms"] = round(ttfa_ms, 1)
-                            self._dbg(f"[trace] final {self._pending_trace}")
+                        rec = self._turn_traces.pop(active_turn_id, None)
+                        if rec is None and (self._pending_trace is not None
+                                            and self._pending_trace.get("turn_id") == active_turn_id):
+                            rec = self._pending_trace
                             self._pending_trace = None
+                        if rec is not None:
+                            rec["ttfa_ms"] = round(ttfa_ms, 1)
+                            self._dbg(f"[trace] final {rec}")
 
     async def _synthesize_and_play(self, phrase: str, gen_id: int) -> bool:
         self.state.status = SessionStatus.SPEAKING
@@ -848,10 +913,13 @@ class VoiceSessionCoordinator:
                 except TimeoutError:
                     # Watchdog: starved mic frames mean a dead/default-device
                     # stream — the classic "no transcribe at all" with zero
-                    # logs. Fail loud with a device hint instead of silence.
-                    self._dbg("[mic] WARNING: no mic frames for 2s — wrong/default device? "
-                              "run --list-devices and check mic gain/mute")
+                    # logs. Fail loud once per stall instead of spamming.
+                    if not self._watchdog_fired:
+                        self._watchdog_fired = True
+                        self._dbg("[mic] WARNING: no mic frames for 2s — wrong/default device? "
+                                  "run --list-devices and check mic gain/mute")
                     continue
+                self._watchdog_fired = False
                 now = time.monotonic()
                 self._last_chunk_ts = now
                 # Always stream to STT first: VAD must never serialize behind
@@ -859,8 +927,8 @@ class VoiceSessionCoordinator:
                 # handled by the energy gate below + transcript suppression.
                 self._enqueue_stt(chunk)
                 # Mic-health window for --debug (RMS avg/peak, VAD in loop).
+                _rms = self._rms16(chunk)
                 try:
-                    _rms = self._rms16(chunk)
                     self._mic_instant = _rms  # fresh level for attribution
                     self._mic_rms_sum += _rms
                     self._mic_rms_peak = max(self._mic_rms_peak, _rms)
@@ -933,7 +1001,7 @@ class VoiceSessionCoordinator:
                 # hysteresis). In text mode the gate is a fallback alongside
                 # interim confirmation; in energy mode it is the decider.
                 # Steady echo only adapts the baseline and never fires.
-                mic_rms = self._rms16(chunk)
+                mic_rms = _rms
                 self._mic_live = max(mic_rms, self._mic_live * 0.95)
                 try:
                     play_rms = self.audio.playback_rms()

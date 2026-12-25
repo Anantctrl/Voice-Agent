@@ -61,7 +61,9 @@ class TranscriptValidator:
                 return False  # repeated-character noise ("aaaa...")
         words = lowered.split()
         if len(words) > 1 and len(set(words)) == 1:
-            return False  # repeated-word stutter ("built built"): STT echo
+            bare = re.sub(r"[^a-z0-9]+", "", words[0])
+            if bare not in TranscriptValidator.VALID_SINGLE_WORDS:
+                return False  # repeated-word stutter ("built built"): STT echo
         # Numeric garbage.
         return not all(char.isdigit() or char.isspace() for char in text)
 

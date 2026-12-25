@@ -1,6 +1,8 @@
 """Validated runtime configuration (Component 1)."""
 from __future__ import annotations
 
+from typing import Literal
+
 from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -58,7 +60,7 @@ class AgentConfig(BaseSettings):
     echo_recency_s: float = 2.0
     # "text": interim transcript with words we are not saying confirms a real
     # interrupt (robust without AEC). "energy": legacy RMS-rise heuristic.
-    barge_in_mode: str = "text"
+    barge_in_mode: Literal["text", "energy"] = "text"
     barge_in_min_novel_words: int = 2
     barge_in_min_novel_ratio: float = 0.5
 
@@ -74,7 +76,7 @@ class AgentConfig(BaseSettings):
     # the worker ever fails. stream_delay_ms hints the mic/speaker loop
     # latency (0 = the library's internal estimator decides).
     aec_enabled: bool = False
-    aec_backend: str = "webrtc"
+    aec_backend: Literal["webrtc", "noop"] = "webrtc"
     aec_delay_ms: float = 0.0
 
     # ---- STT (Deepgram persistent WS) ----
@@ -95,7 +97,7 @@ class AgentConfig(BaseSettings):
     )
 
     # ---- TTS ----
-    tts_provider: str = "cartesia"  # "cartesia" | "elevenlabs"
+    tts_provider: Literal["cartesia", "elevenlabs"] = "cartesia"
     cartesia_api_key: str = Field(default="", alias="CARTESIA_API_KEY")
     cartesia_voice_id: str = "a0e99841-438c-4a64-b679-ae501e7d6091"
     cartesia_model: str = "sonic-english"

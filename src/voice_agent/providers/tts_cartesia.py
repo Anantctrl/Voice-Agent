@@ -11,27 +11,28 @@ All paths yield raw PCM16 mono bytes ready for the DAC queue.
 """
 from __future__ import annotations
 
+import asyncio
 import base64
-import binascii
 import contextlib
 import json
+import uuid
 from collections.abc import AsyncIterator
+from typing import Any
 
 import httpx
 import websockets
 
 
 def _decode_audio_payload(payload: str) -> bytes:
-    """Cartesia sends base64 (current) — older docs showed hex. Accept both."""
+    """Decode base64-encoded PCM16 audio payload from TTS WebSocket frames."""
     s = payload.strip().strip('"')
-    # Heuristic: hex is [0-9a-fA-F] with even length; base64 has +/ or = padding.
+    if not s:
+        return b""
     try:
-        if len(s) % 2 == 0 and all(c in "0123456789abcdefABCDEF" for c in s[:64]):
-            try:
-                return bytes.fromhex(s)
-            except (ValueError, binascii.Error):
-                pass
-        # Pad base64 if needed.
+        # Handle explicit hex prefix if ever encountered; never guess hex on
+        # plain base64 (valid base64 can begin with [0-9a-fA-F]).
+        if s.startswith(("0x", "0X")):
+            return bytes.fromhex(s[2:])
         pad = "=" * (-len(s) % 4)
         return base64.b64decode(s + pad)
     except Exception:
@@ -49,12 +50,36 @@ class CartesiaStreamingTTS:
         self.voice_id = voice_id
         self.model_id = model_id
         self.sample_rate = sample_rate
+        self._ws: Any = None
+        self._ws_lock = asyncio.Lock()
+
+    def _url(self) -> str:
+        return f"{self.WS_URL}?api_key={self.api_key}&cartesia_version=2024-06-10"
+
+    async def _get_ws(self):
+        if self._ws is not None:
+            closed = getattr(self._ws, "closed", False)
+            state = getattr(self._ws, "state", None)
+            if not closed and (state is None or str(getattr(state, "name", "")).upper() != "CLOSED"):
+                return self._ws
+            self._ws = None
+        self._ws = await websockets.connect(self._url(), max_size=8 * 1024 * 1024)
+        return self._ws
+
+    async def _drop_ws(self) -> None:
+        ws, self._ws = self._ws, None
+        if ws is not None:
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(ws.close(), 1.0)
+
+    async def aclose(self) -> None:
+        await self._drop_ws()
 
     async def warmup(self) -> bool:
-        """Background TLS/DNS warmup: handshake then close, no audio."""
+        """Background TLS/DNS warmup: keep one persistent socket open."""
         try:
-            url = f"{self.WS_URL}?api_key={self.api_key}&cartesia_version=2024-06-10"
-            async with websockets.connect(url, max_size=1024):
+            async with self._ws_lock:
+                await self._get_ws()
                 return True
         except Exception:
             return False
@@ -63,28 +88,47 @@ class CartesiaStreamingTTS:
         text = (text or "").strip()
         if not text:
             return
-        url = f"{self.WS_URL}?api_key={self.api_key}&cartesia_version=2024-06-10"
-        async with websockets.connect(url, max_size=8 * 1024 * 1024) as ws:
-            await ws.send(json.dumps({
-                "model_id": self.model_id,
-                "transcript": text,
-                "voice": {"mode": "id", "id": self.voice_id},
-                "output_format": {"container": "raw", "encoding": "pcm_s16le",
-                                  "sample_rate": self.sample_rate},
-                "language": "en",
-            }))
-            async for message in ws:
-                try:
-                    data = json.loads(message)
-                except Exception:
-                    continue
-                chunk_b64 = data.get("data") or data.get("audio") or ""
-                if chunk_b64:
-                    raw = _decode_audio_payload(chunk_b64)
-                    if raw:
-                        yield raw
-                if data.get("done", False) or data.get("status") == "done":
-                    break
+        ctx_id = uuid.uuid4().hex
+        completed = False
+        async with self._ws_lock:
+            ws = await self._get_ws()
+            try:
+                await ws.send(json.dumps({
+                    "context_id": ctx_id,
+                    "model_id": self.model_id,
+                    "transcript": text,
+                    "voice": {"mode": "id", "id": self.voice_id},
+                    "output_format": {"container": "raw", "encoding": "pcm_s16le",
+                                      "sample_rate": self.sample_rate},
+                    "language": "en",
+                }))
+                async for message in ws:
+                    try:
+                        data = json.loads(message)
+                    except Exception:
+                        continue
+                    msg_ctx = data.get("context_id")
+                    if msg_ctx is not None and msg_ctx != ctx_id:
+                        continue  # stale frame from an earlier cancelled context
+                    chunk_b64 = data.get("data") or data.get("audio") or ""
+                    if chunk_b64:
+                        raw = _decode_audio_payload(chunk_b64)
+                        if raw:
+                            yield raw
+                    if data.get("done", False) or data.get("status") == "done":
+                        completed = True
+                        break
+            except asyncio.CancelledError:
+                with contextlib.suppress(Exception):
+                    await ws.send(json.dumps({"context_id": ctx_id, "cancel": True}))
+                await self._drop_ws()
+                raise
+            except Exception:
+                await self._drop_ws()
+                raise
+            finally:
+                if not completed:
+                    await self._drop_ws()
 
 
 class ElevenLabsStreamingTTS:
@@ -120,10 +164,13 @@ class ElevenLabsStreamingTTS:
     def _is_v4(self) -> bool:
         return (self.model_id or "").lower().startswith("eleven_v4")
 
+    def _output_format(self) -> str:
+        return f"pcm_{self.sample_rate}"
+
     async def _synthesize_rest(self, text: str) -> AsyncIterator[bytes]:
         """Eleven v4 path: chunked-REST streaming (no TTS WebSocket)."""
         url = (f"https://api.elevenlabs.io/v1/text-to-speech/{self.voice_id}/stream"
-               f"?output_format=pcm_16000")
+               f"?output_format={self._output_format()}")
         async with self._http().stream(
             "POST", url,
             headers={"xi-api-key": self.api_key, "Content-Type": "application/json"},
@@ -150,7 +197,7 @@ class ElevenLabsStreamingTTS:
                 return False
         try:
             url = (f"wss://api.elevenlabs.io/v1/text-to-speech/{self.voice_id}/stream-input"
-                   f"?model_id={self.model_id}&output_format=pcm_16000")
+                   f"?model_id={self.model_id}&output_format={self._output_format()}")
             async with self._connect(url):
                 return True
         except Exception:
@@ -165,7 +212,7 @@ class ElevenLabsStreamingTTS:
                 yield chunk
             return
         url = (f"wss://api.elevenlabs.io/v1/text-to-speech/{self.voice_id}/stream-input"
-               f"?model_id={self.model_id}&output_format=pcm_16000")
+               f"?model_id={self.model_id}&output_format={self._output_format()}")
         async with self._connect(url) as ws:
             await ws.send(json.dumps({"text": text, "voice_settings": {"stability": 0.5}}))
             await ws.send(json.dumps({"text": ""}))  # flush / EOS marker
@@ -190,7 +237,9 @@ def create_tts_provider(cfg):  # -> CartesiaStreamingTTS | ElevenLabsStreamingTT
     if provider == "elevenlabs":
         return ElevenLabsStreamingTTS(api_key=cfg.elevenlabs_api_key,
                                       voice_id=cfg.elevenlabs_voice_id,
-                                      model_id=cfg.elevenlabs_model)
+                                      model_id=cfg.elevenlabs_model,
+                                      sample_rate=cfg.sample_rate)
     return CartesiaStreamingTTS(api_key=cfg.cartesia_api_key,
                                 voice_id=cfg.cartesia_voice_id,
-                                model_id=cfg.cartesia_model)
+                                model_id=cfg.cartesia_model,
+                                sample_rate=cfg.sample_rate)

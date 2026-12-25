@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import inspect
 import json
 import time
 from collections.abc import Awaitable, Callable
@@ -44,7 +45,6 @@ class DeepgramPersistentSTT:
         self._last_send_ts = 0.0
         self.on_interim = None  # optional sync/async hook(text)
         self.on_speech_started = None  # optional sync/async hook() for SpeechStarted
-        self.log_debug = log_debug
         self.log_debug = log_debug
         # Health counters: interim vs committed turns + last error. If the
         # user sees interim but no replies, the stall is downstream (LLM);
@@ -85,15 +85,16 @@ class DeepgramPersistentSTT:
         self._keepalive_task = asyncio.create_task(self._keepalive_loop(), name="dg-keepalive")
 
     async def _connect_once(self) -> None:
-        # websockets 12.x: extra_headers; 13.1+: additional_headers (both
-        # accepted in 14.x via legacy shim, but we probe safely).
+        # websockets 13.1+ (including 17.x): additional_headers; fall back to
+        # extra_headers only on websockets 12.x.
+        headers = {"Authorization": f"Token {self.api_key}"}
         try:
             self.ws = await websockets.connect(
-                self.ws_url, extra_headers={"Authorization": f"Token {self.api_key}"}  # type: ignore
+                self.ws_url, additional_headers=headers  # type: ignore
             )
         except TypeError:
             self.ws = await websockets.connect(
-                self.ws_url, additional_headers={"Authorization": f"Token {self.api_key}"}  # type: ignore
+                self.ws_url, extra_headers=headers  # type: ignore
             )
 
     async def send_audio(self, pcm16: bytes) -> None:
@@ -183,10 +184,20 @@ class DeepgramPersistentSTT:
                         self.turn_count += 1
                         self._dbg(f"[stt] speech_final turn #{self.turn_count}: {full[:100]!r}")
                         try:
-                            await self.on_turn_complete(full, conf)
-                        except TypeError:
-                            # Legacy single-arg handlers (tests, early wiring).
-                            await self.on_turn_complete(full)
+                            sig = inspect.signature(self.on_turn_complete)
+                            params = list(sig.parameters.values())
+                            accepts_conf = (
+                                len(params) >= 2
+                                or any(p.kind in (inspect.Parameter.VAR_POSITIONAL,) for p in params)
+                            )
+                        except (TypeError, ValueError):
+                            accepts_conf = True
+                        try:
+                            if accepts_conf:
+                                await self.on_turn_complete(full, conf)
+                            else:
+                                # Legacy single-arg handlers (tests, early wiring).
+                                await self.on_turn_complete(full)
                         except Exception as e:
                             self.last_error = f"turn handler failed: {type(e).__name__}: {str(e)[:120]}"
                             self._dbg(f"[stt] {self.last_error}")
