@@ -89,9 +89,12 @@ def make(tokens=("Booking ", "it ", "for ", "Friday. ", "Anything ", "else? "),
 
 
 async def settle(s, t=1.0):
-    end = asyncio.get_running_loop().time() + t
-    while s.active_tasks and asyncio.get_running_loop().time() < end:
-        await asyncio.sleep(0.01)
+    deadline = asyncio.get_running_loop().time() + t
+    while s.active_tasks:
+        remaining = deadline - asyncio.get_running_loop().time()
+        if remaining <= 0:
+            break
+        await asyncio.wait(list(s.active_tasks), timeout=remaining)
 
 
 def test_barge_in_fires_when_synthesis_done_but_audio_still_playing():

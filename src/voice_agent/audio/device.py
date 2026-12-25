@@ -52,12 +52,30 @@ class HybridPlaybackQueue:
 
     def __init__(self, maxsize: int = 64):
         self._q: queue.Queue[bytes] = queue.Queue(maxsize=maxsize)
+        self._waiter_lock = threading.Lock()
+        self._waiters: list[tuple[asyncio.AbstractEventLoop, asyncio.Event]] = []
+
+    def _notify_waiters(self) -> None:
+        with self._waiter_lock:
+            if not self._waiters:
+                return
+            waiters = self._waiters
+            self._waiters = []
+        for loop, ev in waiters:
+            with contextlib.suppress(RuntimeError):
+                loop.call_soon_threadsafe(ev.set)
 
     # -- async side (event loop thread) --
     async def put(self, chunk: bytes) -> None:
         """Backpressure: wait for room instead of dropping the start of speech."""
+        loop = asyncio.get_running_loop()
         while self._q.full():
-            await asyncio.sleep(0.005)
+            ev = asyncio.Event()
+            with self._waiter_lock:
+                if not self._q.full():
+                    break
+                self._waiters.append((loop, ev))
+            await ev.wait()
         self.put_nowait(chunk)
 
     def put_nowait(self, chunk: bytes) -> None:
@@ -72,9 +90,11 @@ class HybridPlaybackQueue:
     # -- callback side (audio thread) --
     def get_nowait(self) -> bytes | None:
         try:
-            return self._q.get_nowait()
+            item = self._q.get_nowait()
         except queue.Empty:
             return None
+        self._notify_waiters()
+        return item
 
     def clear(self) -> int:
         n = 0
@@ -83,7 +103,10 @@ class HybridPlaybackQueue:
                 self._q.get_nowait()
                 n += 1
             except queue.Empty:
-                return n
+                break
+        if n:
+            self._notify_waiters()
+        return n
 
     def empty(self) -> bool:
         return self._q.empty()
@@ -98,6 +121,8 @@ class AudioDeviceManager:
         self.sample_rate = sample_rate
         self.frame_size = frame_size
         self.frame_bytes = frame_size * 2  # int16 mono
+        self.input_device = input_device
+        self.output_device = output_device
         self._loop: asyncio.AbstractEventLoop | None = None
 
         # 64-deep: absorbs event-loop bursts while LLM/TTS stream so the
@@ -174,6 +199,10 @@ class AudioDeviceManager:
                     break
                 buf.extend(chunk)
             take = min(len(buf), need)
+            # Preserve 2-byte PCM16 sample alignment: never emit a half-sample,
+            # leaving any trailing odd byte in `buf` for the next chunk.
+            if take % 2:
+                take -= 1
             tapped: bytes | None = None
             if take > 0:
                 frame = bytes(buf[:take])
@@ -206,18 +235,9 @@ class AudioDeviceManager:
                 # Decay the loudness estimate during underruns so the gate
                 # re-opens promptly after speech ends (no laggy tail).
                 self._play_rms *= 0.94
-        # Queue the reference outside the pending lock (short critical section).
+        # Queue the reference ONCE outside the pending lock (short critical section).
         if tapped is not None:
             self._tap_reference(tapped)
-        # NOTE: tap content is captured above; queueing happens outside the
-        # pending lock to keep the critical section short.
-        if self._aec is not None and take > 0:
-            try:
-                frame_out = bytearray(need)
-                frame_out[:take] = outdata[:take]
-                self._tap_reference(bytes(frame_out))
-            except Exception:
-                pass
 
     def playback_rms(self) -> float:
         with self._pending_lock:
@@ -315,23 +335,25 @@ class AudioDeviceManager:
             mic_a = np.frombuffer(mic_bytes, dtype=np.int16)
             mic_rms = (float(np.sqrt(np.mean(mic_a.astype(np.float64) ** 2)) / 32768.0)
                        if mic_a.size else 0.0)
-            if mic_rms >= 0.004:
-                # Voiced gate: silence frames carry no echo information, and
-                # folding them into ERLE is what made the metric swing wildly.
-                erle = float(info.get("erle_db", 0.0))
-                self._aec_erle += (erle - self._aec_erle) * 0.05
-            if self._proof_n < 50:
-                # Path proof: in/out energy of the first 50 non-bypassed
-                # frames, frozen as evidence that STT-bound audio passed
-                # through the canceller (restarts after a divergence reset).
-                out_a = np.frombuffer(clean, dtype=np.int16).astype(np.float64)
-                in_a = np.frombuffer(mic_bytes[:len(clean)], dtype=np.int16).astype(np.float64)
-                self._proof_in += float(np.sum(in_a * in_a))
-                self._proof_out += float(np.sum(out_a * out_a))
-                self._proof_n += 1
-        self._aec_frames += 1
-        if decision is not None:
-            self._aec_classes[decision.label] = self._aec_classes.get(decision.label, 0) + 1
+            erle = float(info.get("erle_db", 0.0)) if mic_rms >= 0.004 else None
+            with self._label_lock:
+                if erle is not None:
+                    # Voiced gate: silence frames carry no echo information, and
+                    # folding them into ERLE is what made the metric swing wildly.
+                    self._aec_erle += (erle - self._aec_erle) * 0.05
+                if self._proof_n < 50:
+                    # Path proof: in/out energy of the first 50 non-bypassed
+                    # frames, frozen as evidence that STT-bound audio passed
+                    # through the canceller (restarts after a divergence reset).
+                    out_a = np.frombuffer(clean, dtype=np.int16).astype(np.float64)
+                    in_a = np.frombuffer(mic_bytes[:len(clean)], dtype=np.int16).astype(np.float64)
+                    self._proof_in += float(np.sum(in_a * in_a))
+                    self._proof_out += float(np.sum(out_a * out_a))
+                    self._proof_n += 1
+        with self._label_lock:
+            self._aec_frames += 1
+            if decision is not None:
+                self._aec_classes[decision.label] = self._aec_classes.get(decision.label, 0) + 1
         if info.get("diverged", False) and not self._diverge_logged:
             self._diverge_logged = True
             log.warning("aec diverged (sustained negative ERLE): resetting coefficients")
@@ -339,8 +361,9 @@ class AudioDeviceManager:
                 self._aec.reset()
             with contextlib.suppress(Exception):
                 self._processor.monitor.acknowledge()
-            self._proof_in = self._proof_out = 0.0
-            self._proof_n = 0
+            with self._label_lock:
+                self._proof_in = self._proof_out = 0.0
+                self._proof_n = 0
         elif not info.get("diverged", False):
             self._diverge_logged = False
         return clean, decision
@@ -364,6 +387,11 @@ class AudioDeviceManager:
     def aec_stats(self) -> dict:
         with self._label_lock:
             classes = dict(self._aec_classes)
+            frames = self._aec_frames
+            erle = self._aec_erle
+            proof_n = self._proof_n
+            proof_in = self._proof_in
+            proof_out = self._proof_out
         try:
             diverged = bool(self._processor is not None
                             and self._processor.monitor is not None
@@ -374,12 +402,12 @@ class AudioDeviceManager:
             ref_qsize = self._ref_q.qsize()
         except Exception:
             ref_qsize = -1
-        if self._proof_n >= 50 and self._proof_out > 0:
-            path_db = round(10.0 * math.log10(self._proof_in / self._proof_out), 1)
+        if proof_n >= 50 and proof_out > 0:
+            path_db = round(10.0 * math.log10(proof_in / proof_out), 1)
         else:
             path_db = None
         return {"enabled": self._aec is not None, "failed": self._aec_failed,
-                "frames": self._aec_frames, "erle_db": round(self._aec_erle, 1),
+                "frames": frames, "erle_db": round(erle, 1),
                 "classes": classes, "ref_drops": self._aec_ref_drops,
                 "mic_drops": self._aec_mic_drops, "diverged": diverged,
                 "ref_qsize": ref_qsize, "path_db": path_db,
@@ -435,6 +463,10 @@ class AudioDeviceManager:
 
     # ------------------------------------------------------------------
     def start(self, loop: asyncio.AbstractEventLoop) -> None:
+        self.start_with_devices(loop, self.input_device, self.output_device)
+
+    def start_with_devices(self, loop: asyncio.AbstractEventLoop,
+                           input_device: int | None, output_device: int | None) -> None:
         if sd is None:
             raise RuntimeError("sounddevice is not available (PortAudio missing).")
         self._loop = loop
@@ -454,46 +486,10 @@ class AudioDeviceManager:
             self._drain_into(outdata)
 
         self._in_stream = sd.InputStream(
-            samplerate=self.sample_rate,
-            channels=1,
-            dtype="int16",
-            blocksize=self.frame_size,
-            callback=_in_callback,
-        )
-        # RawOutputStream delivers raw bytes to the callback.
-        self._out_stream = sd.RawOutputStream(
-            samplerate=self.sample_rate,
-            channels=1,
-            dtype="int16",
-            blocksize=self.frame_size,
-            callback=_out_callback,
-        )
-        self._in_stream.start()
-        self._out_stream.start()
-        self._start_aec_worker()
-
-    def start_with_devices(self, loop: asyncio.AbstractEventLoop,
-                           input_device: int | None, output_device: int | None) -> None:
-        if sd is None:
-            raise RuntimeError("sounddevice is not available (PortAudio missing).")
-        self._loop = loop
-
-        def _in_callback(indata, frames, time_info, status) -> None:
-            if status is not None and getattr(status, "input_overflow", False):
-                self.input_overflows += 1
-            try:
-                raw = bytes(indata)
-            except Exception:
-                return
-            self._route_mic(raw)
-
-        def _out_callback(outdata, frames, time_info, status) -> None:
-            self._drain_into(outdata)
-
-        self._in_stream = sd.InputStream(
             samplerate=self.sample_rate, channels=1, dtype="int16",
             blocksize=self.frame_size, callback=_in_callback, device=input_device,
         )
+        # RawOutputStream delivers raw bytes to the callback.
         self._out_stream = sd.RawOutputStream(
             samplerate=self.sample_rate, channels=1, dtype="int16",
             blocksize=self.frame_size, callback=_out_callback, device=output_device,

@@ -1,0 +1,349 @@
+"""Regression tests covering verified engineering-review fixes."""
+from __future__ import annotations
+
+import asyncio
+import base64
+import json
+import time
+from types import SimpleNamespace
+
+import pytest
+
+from voice_agent.audio.aec import WebRtcAec
+from voice_agent.audio.device import AudioDeviceManager
+from voice_agent.audio.speaker import SpeakerClassifier
+from voice_agent.config import AgentConfig
+from voice_agent.pipeline.chunker import AdaptiveClauseChunker
+from voice_agent.pipeline.session import VoiceSessionCoordinator
+from voice_agent.pipeline.validator import TranscriptValidator
+from voice_agent.providers import llm_groq, stt_deepgram, tts_cartesia
+from voice_agent.providers.llm_groq import GroqStreamingLLM
+from voice_agent.providers.stt_deepgram import DeepgramPersistentSTT
+from voice_agent.providers.tts_cartesia import (
+    CartesiaStreamingTTS,
+    _decode_audio_payload,
+    create_tts_provider,
+)
+
+
+def test_drain_into_taps_aec_reference_exactly_once():
+    mgr = AudioDeviceManager()
+    mgr.enable_aec(WebRtcAec(), SpeakerClassifier())
+    taps: list[int] = []
+    orig = mgr._tap_reference
+    mgr._tap_reference = lambda f: (taps.append(len(f)), orig(f))  # type: ignore[method-assign]
+    mgr.output_queue.put_nowait(b"\x01\x00" * mgr.frame_size)
+    out = bytearray(mgr.frame_bytes)
+    mgr._drain_into(out)
+    assert len(taps) == 1
+    assert mgr._ref_q.qsize() == 1
+
+
+def test_drain_into_preserves_pcm16_sample_alignment_on_odd_chunks():
+    mgr = AudioDeviceManager()
+    mgr.output_queue.put_nowait(b"\x01\x02" * mgr.frame_size + b"\x03")
+    mgr.output_queue.put_nowait(b"\x04\x05" * mgr.frame_size)
+    out1 = bytearray(mgr.frame_bytes)
+    mgr._drain_into(out1)
+    assert bytes(out1[-4:]) == b"\x01\x02\x01\x02"
+    assert bytes(mgr._pending) == b"\x03"
+
+    out2 = bytearray(mgr.frame_bytes)
+    mgr._drain_into(out2)
+    # Odd trailing byte 0x03 pairs with first byte 0x04 of next chunk.
+    assert bytes(out2[:4]) == b"\x03\x04\x05\x04"
+    assert len(mgr._pending) == 1  # remaining byte pairs with next chunk
+
+
+def test_device_manager_retains_configured_device_indices():
+    mgr = AudioDeviceManager(input_device=3, output_device=7)
+    assert mgr.input_device == 3
+    assert mgr.output_device == 7
+
+
+def test_echo_matching_uses_word_boundaries_not_substrings():
+    f = VoiceSessionCoordinator._is_likely_echo
+    assert f("no", "I do not know") is False
+    assert f("hi", "this is great") is False
+    assert f("cat", "That is a vacation") is False
+    assert f("Can I help you today?", "Hey there! How can I help you today?") is True
+    assert VoiceSessionCoordinator._strip_echo_prefix("no", "I do not know") == "no"
+
+
+def test_energy_barge_in_enforces_cooldown():
+    class _Audio:
+        def is_playing(self):
+            return True
+
+    s = VoiceSessionCoordinator(audio=_Audio(), vad=None, stt=None, llm=None, tts=None,  # type: ignore[arg-type]
+                                barge_in_cooldown_s=0.5)
+    for _ in range(10):
+        s._update_echo(0.006, 0.10)
+    assert s._energy_should_fire(0.05, 0.10, 10, episode_age_s=5.0) == "fast"
+    s._last_barge_ts = time.monotonic()
+    assert s._energy_should_fire(0.05, 0.10, 10, episode_age_s=5.0) is None
+
+
+def test_chunker_keeps_decimals_abbreviations_and_hyphens():
+    def run(tokens: list[str]) -> list[str]:
+        c = AdaptiveClauseChunker()
+        out: list[str] = []
+        for tok in tokens:
+            out.extend(c.push(tok))
+        out.extend(c.flush())
+        return out
+
+    assert run(["The ", "price ", "is ", "3.14 ", "dollars."]) == ["The price is 3.14 dollars."]
+    assert run(["e.g. ", "cats ", "and ", "dogs."]) == ["e.g. cats and dogs."]
+    assert run(["A ", "well-known ", "rule ", "applies."]) == ["A well-known rule applies."]
+    assert run(["Hello", " world", "!", " How", " are", " you?"]) == ["Hello world!", "How are you?"]
+
+
+def test_validator_accepts_natural_repeated_allowlist_words():
+    v = TranscriptValidator()
+    assert v.validate("no no", confidence=0.99)[0] is True
+    assert v.validate("yeah yeah yeah", confidence=0.99)[0] is True
+    assert v.validate("built built") == (False, "incoherent")
+
+
+def test_decode_audio_payload_prefers_base64_without_hex_collision():
+    payload = "deadbeef" * 10  # valid base64 that happens to be hex characters
+    assert _decode_audio_payload(payload) == base64.b64decode(payload)
+    assert _decode_audio_payload("0xdeadbeef") == bytes.fromhex("deadbeef")
+
+
+def test_create_tts_provider_propagates_sample_rate():
+    cfg_c = AgentConfig(DEEPGRAM_API_KEY="x", GROQ_API_KEY="x", CARTESIA_API_KEY="x",
+                        tts_provider="cartesia", sample_rate=24_000)
+    assert create_tts_provider(cfg_c).sample_rate == 24_000
+
+    cfg_e = AgentConfig(DEEPGRAM_API_KEY="x", GROQ_API_KEY="x", ELEVENLABS_API_KEY="x",
+                        tts_provider="elevenlabs", sample_rate=24_000)
+    tts_e = create_tts_provider(cfg_e)
+    assert tts_e.sample_rate == 24_000
+    assert tts_e._output_format() == "pcm_24000"  # type: ignore[attr-defined]
+
+
+def test_groq_history_and_retry_narrowing():
+    llm = GroqStreamingLLM(api_key="test-key", system_prompt="sys")
+
+    class _Boom401(Exception):
+        status_code = 401
+
+    class _BadReasoning(Exception):
+        status_code = 400
+
+    calls = 0
+
+    async def fake_create_401(**kwargs):
+        nonlocal calls
+        calls += 1
+        raise _Boom401("unauthorized")
+
+    async def run():
+        nonlocal calls
+        llm.client.chat.completions.create = fake_create_401  # type: ignore[method-assign]
+        with pytest.raises(_Boom401):
+            async for _ in llm.stream_response("hello"):
+                pass
+        assert calls == 1  # must NOT retry on 401
+        # Cancelled/failed turn must not leave orphaned user message in history.
+        assert [m["role"] for m in llm.history] == ["system"]
+
+        # Unsupported reasoning_effort 400 DOES retry once without it.
+        calls = 0
+
+        async def fake_create_400(**kwargs):
+            nonlocal calls
+            calls += 1
+            if "reasoning_effort" in kwargs:
+                raise _BadReasoning("unsupported parameter: reasoning_effort")
+
+            async def _gen():
+                yield SimpleNamespace(choices=[SimpleNamespace(delta=SimpleNamespace(content="ok"))])
+
+            return _gen()
+
+        llm.client.chat.completions.create = fake_create_400  # type: ignore[method-assign]
+        tokens = [t async for t in llm.stream_response("hello")]
+        assert tokens == ["ok"]
+        assert calls == 2
+        llm.commit_assistant("ok")
+        assert [m["role"] for m in llm.history] == ["system", "user", "assistant"]
+
+    asyncio.run(run())
+    assert llm_groq._is_reasoning_effort_unsupported(TypeError("bad kw")) is True
+
+
+def test_cartesia_reuses_persistent_ws_and_filters_context_id(monkeypatch):
+    connects = 0
+
+    class _FakeCartesiaWS:
+        def __init__(self):
+            self.closed = False
+            self._queue: asyncio.Queue[str] = asyncio.Queue()
+
+        async def send(self, payload: str):
+            req = json.loads(payload)
+            ctx = req["context_id"]
+            # Emit one stale frame from an unrelated context, then real audio + done.
+            self._queue.put_nowait(json.dumps({
+                "context_id": "stale-ctx",
+                "data": base64.b64encode(b"\xff\xff").decode(),
+            }))
+            self._queue.put_nowait(json.dumps({
+                "context_id": ctx,
+                "data": base64.b64encode(b"\x01\x00\x02\x00").decode(),
+            }))
+            self._queue.put_nowait(json.dumps({"context_id": ctx, "done": True}))
+
+        async def close(self):
+            self.closed = True
+
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            return await self._queue.get()
+
+    async def fake_connect(*args, **kwargs):
+        nonlocal connects
+        connects += 1
+        return _FakeCartesiaWS()
+
+    monkeypatch.setattr(tts_cartesia.websockets, "connect", fake_connect)
+
+    async def run():
+        tts = CartesiaStreamingTTS(api_key="k", voice_id="v")
+        c1 = [b async for b in tts.synthesize_stream("first")]
+        c2 = [b async for b in tts.synthesize_stream("second")]
+        await tts.aclose()
+        assert connects == 1  # reused across phrases
+        assert c1 == [b"\x01\x00\x02\x00"]
+        assert c2 == [b"\x01\x00\x02\x00"]
+
+    asyncio.run(run())
+
+
+def test_deepgram_does_not_double_invoke_handler_on_internal_type_error(monkeypatch):
+    calls = 0
+
+    class _WS:
+        def __init__(self):
+            self.msgs = [json.dumps({
+                "channel": {"alternatives": [{"transcript": "hello world", "confidence": 0.9}]},
+                "is_final": True,
+                "speech_final": True,
+            })]
+
+        async def close(self):
+            pass
+
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            if self.msgs:
+                return self.msgs.pop(0)
+            raise StopAsyncIteration
+
+    seen_kwargs: list[dict] = []
+
+    async def fake_connect(*args, **kwargs):
+        seen_kwargs.append(kwargs)
+        return _WS()
+
+    monkeypatch.setattr(stt_deepgram.websockets, "connect", fake_connect)
+
+    async def buggy_handler(text: str, conf: float | None = None):
+        nonlocal calls
+        calls += 1
+        raise TypeError("internal bug")
+
+    async def run():
+        stt = DeepgramPersistentSTT("k", buggy_handler)
+        await stt.connect()
+        await asyncio.sleep(0.05)
+        await stt.close()
+
+    asyncio.run(run())
+    assert calls == 1  # never retried with 1 arg
+    assert "additional_headers" in seen_kwargs[0]
+
+
+def test_session_start_preserves_existing_stt_callback():
+    class _Audio:
+        input_queue: asyncio.Queue = asyncio.Queue()
+        output_queue: asyncio.Queue = asyncio.Queue()
+
+        def start(self, loop):
+            pass
+
+        def stop(self):
+            pass
+
+    async def custom_cb(text: str, conf: float | None = None):
+        pass
+
+    class _STT:
+        def __init__(self):
+            self.on_turn_complete = custom_cb
+
+        async def connect(self):
+            pass
+
+        async def close(self):
+            pass
+
+        async def send_audio(self, chunk):
+            pass
+
+    async def run():
+        stt = _STT()
+        s = VoiceSessionCoordinator(_Audio(), None, stt, None, None)  # type: ignore[arg-type]
+        await s.start()
+        assert stt.on_turn_complete is custom_cb
+        await s.stop()
+
+    asyncio.run(run())
+
+
+def test_execute_turn_pipelines_llm_and_tts():
+    events: list[str] = []
+
+    class _Audio:
+        def __init__(self):
+            self.output_queue: asyncio.Queue = asyncio.Queue()
+
+        def is_playing(self):
+            return False
+
+        def clear_playback(self):
+            pass
+
+    class _LLM:
+        async def stream_response(self, prompt: str):
+            events.append("llm:1")
+            yield "Hello there friend! "
+            await asyncio.sleep(0.01)
+            events.append("llm:2")
+            yield "Second sentence here."
+
+        def commit_assistant(self, text: str):
+            pass
+
+    class _TTS:
+        async def synthesize_stream(self, text: str):
+            events.append(f"tts:start:{text}")
+            await asyncio.sleep(0.05)
+            yield b"\x01\x00" * 64
+            events.append(f"tts:end:{text}")
+
+    async def run():
+        s = VoiceSessionCoordinator(_Audio(), None, None, _LLM(), _TTS())  # type: ignore[arg-type]
+        s._running = True
+        await s._execute_turn("hi", s.generation_id, turn_id=1)
+
+    asyncio.run(run())
+    # Producer emits sentence 2 BEFORE TTS finishes sentence 1.
+    assert events.index("llm:2") < events.index("tts:end:Hello there friend!")

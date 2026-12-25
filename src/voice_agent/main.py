@@ -120,7 +120,8 @@ async def run_check_mic(seconds: float = 5.0) -> int:
 
 
 async def run_live(cfg: AgentConfig, debug: bool = False) -> int:
-    audio = AudioDeviceManager(sample_rate=cfg.sample_rate, frame_size=cfg.frame_size)
+    audio = AudioDeviceManager(sample_rate=cfg.sample_rate, frame_size=cfg.frame_size,
+                               input_device=cfg.input_device, output_device=cfg.output_device)
     if cfg.aec_enabled:
         from voice_agent.audio.aec import create_canceller
         from voice_agent.audio.speaker import SpeakerClassifier
@@ -184,10 +185,10 @@ async def run_live(cfg: AgentConfig, debug: bool = False) -> int:
     print(f"{DIM} LLM={cfg.groq_model} STT={cfg.deepgram_model} "
           f"TTS={cfg.tts_provider} VAD_thr={cfg.vad_threshold} "
           f"AEC={'on' if cfg.aec_enabled else 'off'}{RESET}")
+    stop_event = asyncio.Event()
     try:
         await session.start()
-        while True:
-            await asyncio.sleep(0.5)
+        await stop_event.wait()
     except asyncio.CancelledError:
         # Python 3.11+: first Ctrl+C cancels the main task (KeyboardInterrupt
         # is only raised on a second one), so shut down here.

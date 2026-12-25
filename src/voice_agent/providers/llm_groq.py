@@ -8,12 +8,21 @@ larger budgets only lengthen worst-case TTFT).
 """
 from __future__ import annotations
 
+import contextlib
 from collections.abc import AsyncIterator
 
 try:
     from groq import AsyncGroq
 except Exception as e:  # pragma: no cover
     raise RuntimeError("groq is required: pip install groq") from e
+
+
+def _is_reasoning_effort_unsupported(exc: Exception) -> bool:
+    """True only when the SDK or API rejected `reasoning_effort` itself."""
+    if isinstance(exc, TypeError):
+        return True
+    status = getattr(exc, "status_code", None)
+    return status == 400 and "reasoning_effort" in str(exc).lower()
 
 
 class GroqStreamingLLM:
@@ -28,18 +37,28 @@ class GroqStreamingLLM:
         self.max_tokens = max_tokens
         self.reasoning_effort = reasoning_effort
         self.history: list[dict] = [{"role": "system", "content": system_prompt}]
+        self._pending_user: str | None = None
+
+    async def aclose(self) -> None:
+        close = getattr(self.client, "close", None)
+        if callable(close):
+            with contextlib.suppress(Exception):
+                r = close()
+                if hasattr(r, "__await__"):
+                    await r
 
     async def _create_stream(self, messages: list[dict]):
         kwargs: dict = {"model": self.model, "messages": messages, "stream": True,
                         "temperature": self.temperature, "max_tokens": self.max_tokens}
         # Reasoning models (gpt-oss, qwen3) accept reasoning_effort; plain
-        # chat models reject it — retry without on TypeError/400.
+        # chat models reject it — retry without ONLY on that mismatch.
         if self.reasoning_effort:
             try:
                 return await self.client.chat.completions.create(
                     **kwargs, reasoning_effort=self.reasoning_effort)  # type: ignore
-            except Exception:
-                pass
+            except Exception as e:
+                if not _is_reasoning_effort_unsupported(e):
+                    raise
         return await self.client.chat.completions.create(**kwargs)
 
     async def warmup(self) -> bool:
@@ -48,11 +67,15 @@ class GroqStreamingLLM:
             kwargs: dict = {"model": self.model,
                             "messages": [{"role": "user", "content": "hi"}],
                             "max_tokens": 1, "temperature": self.temperature}
-            try:
-                await self.client.chat.completions.create(
-                    **kwargs, reasoning_effort="low")  # type: ignore
-            except TypeError:
-                await self.client.chat.completions.create(**kwargs)
+            if self.reasoning_effort:
+                try:
+                    await self.client.chat.completions.create(
+                        **kwargs, reasoning_effort=self.reasoning_effort)  # type: ignore
+                    return True
+                except Exception as e:
+                    if not _is_reasoning_effort_unsupported(e):
+                        return False
+            await self.client.chat.completions.create(**kwargs)
             return True
         except Exception:
             return False
@@ -66,8 +89,10 @@ class GroqStreamingLLM:
         return [self.history[0]] + tail
 
     async def stream_response(self, user_text: str) -> AsyncIterator[str]:
-        self.history.append({"role": "user", "content": user_text})
-        messages = self._messages()
+        # Hold the pending user prompt until commit_assistant() so cancelled
+        # or failed turns never leave orphaned consecutive user messages.
+        self._pending_user = user_text
+        messages = [*self._messages(), {"role": "user", "content": user_text}]
         stream = await self._create_stream(messages)
         try:
             async for chunk in stream:
@@ -92,6 +117,9 @@ class GroqStreamingLLM:
     def commit_assistant(self, text: str) -> None:
         """Record what the assistant actually said (partial text on barge-in)."""
         if text:
+            if self._pending_user is not None:
+                self.history.append({"role": "user", "content": self._pending_user})
+                self._pending_user = None
             self.history.append({"role": "assistant", "content": text})
         # Bound memory: keep system + last 12 exchanges.
         if len(self.history) > 25:
