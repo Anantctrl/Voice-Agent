@@ -30,12 +30,14 @@ class DeepgramPersistentSTT:
                  on_turn_complete: Callable[..., Awaitable[None]],
                  model: str = "nova-3", endpointing_ms: int = 100,
                  sample_rate: int = 16_000,
+                 utterance_end_ms: int = 1000,
                  log_debug: Callable[[str], None] | None = None):
         self.api_key = api_key
         self.on_turn_complete = on_turn_complete
         self.model = model
         self.endpointing_ms = endpointing_ms
         self.sample_rate = sample_rate
+        self.utterance_end_ms = utterance_end_ms
         self.ws = None
         self._running = False
         self._recv_task: asyncio.Task | None = None
@@ -66,6 +68,7 @@ class DeepgramPersistentSTT:
             "wss://api.deepgram.com/v1/listen"
             f"?encoding=linear16&sample_rate={self.sample_rate}&channels=1"
             f"&model={self.model}&endpointing={self.endpointing_ms}"
+            f"&utterance_end_ms={self.utterance_end_ms}"
             "&interim_results=true&smart_format=true"
             "&vad_events=true"  # SpeechStarted diagnostics (no behavior change)
         )
@@ -123,6 +126,37 @@ class DeepgramPersistentSTT:
         except asyncio.CancelledError:
             pass
 
+    async def _flush_turn(self, reason: str = "speech_final") -> None:
+        if not self._current_parts:
+            return
+        full = " ".join(self._current_parts).strip()
+        confs = [c for c in self._current_confs if c is not None]
+        conf = (sum(confs) / len(confs)) if confs else None
+        self._current_parts.clear()
+        self._current_confs.clear()
+        if not full:
+            return
+        self.turn_count += 1
+        self._dbg(f"[stt] {reason} turn #{self.turn_count}: {full[:100]!r}")
+        try:
+            sig = inspect.signature(self.on_turn_complete)
+            params = list(sig.parameters.values())
+            accepts_conf = (
+                len(params) >= 2
+                or any(p.kind in (inspect.Parameter.VAR_POSITIONAL,) for p in params)
+            )
+        except (TypeError, ValueError):
+            accepts_conf = True
+        try:
+            if accepts_conf:
+                await self.on_turn_complete(full, conf)
+            else:
+                # Legacy single-arg handlers (tests, early wiring).
+                await self.on_turn_complete(full)
+        except Exception as e:
+            self.last_error = f"turn handler failed: {type(e).__name__}: {str(e)[:120]}"
+            self._dbg(f"[stt] {self.last_error}")
+
     async def _receive_loop(self) -> None:
         assert self.ws is not None, "supervisor connects before receiving"
         try:
@@ -130,6 +164,11 @@ class DeepgramPersistentSTT:
                 try:
                     data = json.loads(message) if isinstance(message, (str, bytes)) else {}
                 except Exception:
+                    continue
+                if isinstance(data, dict) and data.get("type") == "UtteranceEnd":
+                    # Noisy-room safety net: commit buffered final segments
+                    # even when ambient noise prevents 100 ms of pure silence.
+                    await self._flush_turn(reason="utterance_end")
                     continue
                 if isinstance(data, dict) and data.get("type") == "SpeechStarted":
                     # Server-side VAD fired: proves audio arrives intelligibly
@@ -170,32 +209,7 @@ class DeepgramPersistentSTT:
                     except Exception as e:
                         self._dbg(f"[stt] interim hook failed: {e}")
                 if speech_final and self._current_parts:
-                    full = " ".join(self._current_parts).strip()
-                    confs = [c for c in self._current_confs if c is not None]
-                    conf = (sum(confs) / len(confs)) if confs else None
-                    self._current_parts.clear()
-                    self._current_confs.clear()
-                    if full:
-                        self.turn_count += 1
-                        self._dbg(f"[stt] speech_final turn #{self.turn_count}: {full[:100]!r}")
-                        try:
-                            sig = inspect.signature(self.on_turn_complete)
-                            params = list(sig.parameters.values())
-                            accepts_conf = (
-                                len(params) >= 2
-                                or any(p.kind in (inspect.Parameter.VAR_POSITIONAL,) for p in params)
-                            )
-                        except (TypeError, ValueError):
-                            accepts_conf = True
-                        try:
-                            if accepts_conf:
-                                await self.on_turn_complete(full, conf)
-                            else:
-                                # Legacy single-arg handlers (tests, early wiring).
-                                await self.on_turn_complete(full)
-                        except Exception as e:
-                            self.last_error = f"turn handler failed: {type(e).__name__}: {str(e)[:120]}"
-                            self._dbg(f"[stt] {self.last_error}")
+                    await self._flush_turn(reason="speech_final")
         except asyncio.CancelledError:
             raise
         except Exception as e:

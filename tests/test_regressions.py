@@ -391,3 +391,204 @@ def test_cartesia_uses_current_endpoint_model_and_raises_on_error(monkeypatch):
                 pass
 
     asyncio.run(run())
+
+
+def test_first_turn_cancels_background_warmup():
+    class _Audio:
+        def is_playing(self):
+            return False
+
+        def clear_playback(self):
+            pass
+
+    class _LLM:
+        async def stream_response(self, prompt: str):
+            yield "ok"
+
+        def commit_assistant(self, text: str):
+            pass
+
+    class _TTS:
+        async def synthesize_stream(self, text: str):
+            yield b"\x01\x00" * 16
+
+    cancelled = False
+
+    async def fake_warmup():
+        nonlocal cancelled
+        try:
+            await asyncio.sleep(10.0)
+        except asyncio.CancelledError:
+            cancelled = True
+            raise
+
+    async def run():
+        s = VoiceSessionCoordinator(_Audio(), None, None, _LLM(), _TTS())  # type: ignore[arg-type]
+        s._running = True
+        s._warm_task = asyncio.create_task(fake_warmup())
+        await asyncio.sleep(0)
+        await s.on_turn_complete("hello there friend")
+        await asyncio.gather(s._warm_task, return_exceptions=True)
+        for t in list(s.active_tasks):
+            await asyncio.gather(t, return_exceptions=True)
+        assert cancelled is True
+
+    asyncio.run(run())
+
+
+def test_text_mode_does_not_fire_energy_barge_in():
+    class _Audio:
+        def __init__(self):
+            self.input_queue: asyncio.Queue[bytes] = asyncio.Queue(maxsize=64)
+            self.playing = True
+            self.cleared = 0
+
+        def is_playing(self):
+            return self.playing
+
+        def playback_rms(self):
+            return 0.15
+
+        def playback_episode_age(self):
+            return 5.0
+
+        def input_stats(self):
+            return {}
+
+        def aec_stats(self):
+            return {"enabled": False}
+
+        def clear_playback(self):
+            self.cleared += 1
+            self.playing = False
+
+        def pop_label(self):
+            return None
+
+    class _VAD:
+        def is_speech(self, chunk):
+            return True
+
+    class _STT:
+        on_turn_complete = None
+
+        async def send_audio(self, chunk):
+            pass
+
+    async def run():
+        audio = _Audio()
+        s = VoiceSessionCoordinator(audio, _VAD(), _STT(), None, None,  # type: ignore[arg-type]
+                                    barge_in_mode="text")
+        for _ in range(10):
+            s._update_echo(0.01, 0.15)
+        s._running = True
+        loud = (b"\x00\x30") * 512
+        for _ in range(10):
+            audio.input_queue.put_nowait(loud)
+        ingest = asyncio.create_task(s._audio_ingest_loop())
+        await asyncio.sleep(0.15)
+        s._running = False
+        ingest.cancel()
+        await asyncio.gather(ingest, return_exceptions=True)
+        assert s.generation_id == 0
+        assert audio.cleared == 0
+
+    asyncio.run(run())
+
+
+def test_deepgram_flushes_turn_on_utterance_end(monkeypatch):
+    class _WS:
+        def __init__(self):
+            self.msgs = [
+                json.dumps({
+                    "channel": {"alternatives": [{"transcript": "Hello there", "confidence": 0.95}]},
+                    "is_final": True,
+                    "speech_final": False,
+                }),
+                json.dumps({"type": "UtteranceEnd"}),
+            ]
+
+        async def close(self):
+            pass
+
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            if self.msgs:
+                return self.msgs.pop(0)
+            raise StopAsyncIteration
+
+    async def fake_connect(*args, **kwargs):
+        return _WS()
+
+    monkeypatch.setattr(stt_deepgram.websockets, "connect", fake_connect)
+    got: list[tuple[str, float | None]] = []
+
+    async def on_turn(text: str, conf: float | None = None):
+        got.append((text, conf))
+
+    async def run():
+        stt = DeepgramPersistentSTT("k", on_turn)
+        assert "utterance_end_ms=1000" in stt.ws_url
+        await stt.connect()
+        await asyncio.sleep(0.05)
+        await stt.close()
+
+    asyncio.run(run())
+    assert got == [("Hello there", 0.95)]
+
+
+def test_text_confirmed_barge_in_final_utterance_is_not_dropped_as_echo():
+    class _Audio:
+        def __init__(self):
+            self.playing = True
+            self.output_queue: asyncio.Queue[bytes] = asyncio.Queue()
+
+        def is_playing(self):
+            return self.playing
+
+        def seconds_since_playback(self):
+            return 0.1
+
+        def clear_playback(self):
+            self.playing = False
+
+        def aec_stats(self):
+            return {"enabled": True, "erle_db": 20.4}
+
+    class _LLM:
+        def __init__(self):
+            self.prompts: list[str] = []
+
+        async def stream_response(self, prompt: str):
+            self.prompts.append(prompt)
+            yield "ok"
+
+        def commit_assistant(self, text: str):
+            pass
+
+    class _TTS:
+        async def synthesize_stream(self, text: str):
+            yield b"\x01\x00" * 16
+
+    async def run():
+        llm = _LLM()
+        s = VoiceSessionCoordinator(_Audio(), None, None, llm, _TTS())  # type: ignore[arg-type]
+        s._recent_assistant.append(
+            "Sure thing! Let's chat like how AI works and what catches your eye."
+        )
+        s._recent_assistant.append(
+            "Large language models learn patterns and statistical relationships."
+        )
+        s.state.status = "SPEAKING"  # type: ignore[assignment]
+        await s.on_interim_text("Like, how it is related to machine")
+        assert {"related", "machine"}.issubset(s._barge_novel_words)
+        await s.on_turn_complete("Like, how it is related to machine learning?", confidence=0.99)
+        for t in list(s.active_tasks):
+            await t
+        assert len(llm.prompts) == 1
+        assert "related to machine learning" in llm.prompts[0]
+        assert not s._barge_novel_words
+
+    asyncio.run(run())

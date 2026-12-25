@@ -55,7 +55,7 @@ class AgentConfig(BaseSettings):
     # Echo-overlap/prefix filters are skipped when the speaker has been
     # silent this long with no recent barge: echo is then physically
     # impossible, so topical follow-ups can't be mistaken for it.
-    echo_recency_s: float = 2.0
+    echo_recency_s: float = 5.0
     # "text": interim transcript with words we are not saying confirms a real
     # interrupt (robust without AEC). "energy": legacy RMS-rise heuristic.
     barge_in_mode: Literal["text", "energy"] = "text"

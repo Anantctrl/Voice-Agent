@@ -46,6 +46,7 @@ STOPWORDS = frozenset({
     "the", "a", "an", "to", "of", "is", "it", "in", "and", "that", "this",
     "for", "on", "are", "was", "be", "as", "at", "or", "by", "with", "from",
     "you", "we", "they", "he", "she", "i", "me", "my", "your", "our",
+    "how", "what", "why", "when", "where", "like",
 })
 
 
@@ -90,7 +91,7 @@ class VoiceSessionCoordinator:
                  barge_in_fast_ratio: float = 3.5,
                  barge_in_fast_frames: int = 2,
                  barge_in_blank_s: float = 0.4,
-                 echo_recency_s: float = 2.0,
+                 echo_recency_s: float = 5.0,
                  barge_in_mode: str = "text",
                  barge_in_min_novel_words: int = 2,
                  barge_in_min_novel_ratio: float = 0.5,
@@ -128,6 +129,7 @@ class VoiceSessionCoordinator:
         # the strict echo bar even when idle/flushed (echo tails outlive it).
         self.barge_in_suspicion_s = 1.5
         self._last_barge_ts: float | None = None
+        self._barge_novel_words: set[str] = set()
         # Live mic peak (fast attack, slow release) for the 1-word rule.
         self._mic_live: float = 0.0
         # Instantaneous frame RMS for attribution: the peak above decays too
@@ -344,6 +346,7 @@ class VoiceSessionCoordinator:
         self.state.new_generation()  # 1. invalidate token
         self._speech_started_ts = None
         self._last_barge_ts = time.monotonic()
+        self._barge_novel_words.clear()
         self._last_interim_words = []
         self.audio.clear_playback()  # 2. flush hardware buffer instantly
         for task in list(self.active_tasks):  # 3. cancel network tasks
@@ -426,12 +429,14 @@ class VoiceSessionCoordinator:
             self._dbg(f"[barge] text-confirmed: novel={novel[:6]} interim={text[:60]!r}")
             self.metrics.count("barge:text")
             self._cancel_turn()
+            self._barge_novel_words = set(novel)
             return
         if len(novel) == 1 and ratio >= 1.0 and self._energy_confirms():
             # "Stop!" — single novel word plus a hot mic: real interrupt.
             self._dbg(f"[barge] text-confirmed (1-word): novel={novel} interim={text[:60]!r}")
             self.metrics.count("barge:text-1word")
             self._cancel_turn()
+            self._barge_novel_words = set(novel)
             return
         if novel:
             self._dbg(f"[barge] almost: novel={novel[:6]} ratio={ratio:.2f} "
@@ -630,6 +635,20 @@ class VoiceSessionCoordinator:
                            and (tsb is None or tsb > self.echo_recency_s))
         if echo_impossible:
             self._dbg(f"[filter] recency gate: silent {since_play:.1f}s, echo impossible")
+        if tsb is None or tsb >= self.barge_in_suspicion_s:
+            self._barge_novel_words.clear()
+        barge_confirmed = bool(
+            self._barge_novel_words
+            and tsb is not None
+            and tsb < self.barge_in_suspicion_s
+            and self._barge_novel_words.issubset(set(self._norm_words(text)))
+        )
+        if barge_confirmed:
+            # The interim barge-in layer already proved these novel words are
+            # human speech — never let the suspicion window drop the final form
+            # of the exact same utterance.
+            self._dbg(f"[filter] barge-confirmed: {sorted(self._barge_novel_words)[:6]}")
+            self._barge_novel_words.clear()
         if (not playing) and short and self._expects_answer():
             # Answering our question ("Friday?" <- "Friday"): accept without
             # echo/validator screening, which cannot tell answers from echo.
@@ -639,7 +658,7 @@ class VoiceSessionCoordinator:
             # (fragments, noise, post-barge shards) — including short idle
             # replies without a question, so bare fragments ("sit") cannot
             # hijack the conversation; echo matching follows unless the
-            # recency gate already ruled echo out.
+            # recency gate or prior text barge-in already ruled echo out.
             ok, reason = self.validator.validate(text, confidence, tsb)
             if not ok:
                 self.metrics.count(f"turn_dropped:validator-{reason}")
@@ -665,7 +684,7 @@ class VoiceSessionCoordinator:
                 if stripped != text:
                     self._dbg(f"[filter] de-echoed {text[:60]!r} -> {stripped[:60]!r}")
                     text = stripped
-            if (not echo_impossible) and self._is_likely_echo(
+            if (not echo_impossible) and (not barge_confirmed) and self._is_likely_echo(
                     text, reference, threshold=0.4 if playing else 0.6):
                 rescued = self._rescue_tail(text, reference)
                 if rescued:
@@ -679,6 +698,10 @@ class VoiceSessionCoordinator:
                                 validation="dropped-echo-overlap", tts_playing=playing,
                                 turn_id=self.state.turn_count + 1)
                     return
+        if self._warm_task and not self._warm_task.done():
+            # A real turn is starting: cancel background warmup immediately so
+            # it never competes for network bandwidth or holds the TTS WS lock.
+            self._warm_task.cancel()
         if self.active_tasks:
             self._cancel_turn()  # never let two turns speak at once
         self.state.current_spoken = ""
@@ -972,14 +995,18 @@ class VoiceSessionCoordinator:
                     play_rms = self.audio.playback_rms()
                 except Exception:
                     play_rms = 0.0
+                if self.barge_in_mode == "text":
+                    # Text mode owns interrupts via interim delta-novelty; keep
+                    # echo baseline warm for 1-word energy confirmation and
+                    # SpeechStarted attribution without cutting on raw loudness.
+                    self._update_echo(mic_rms, play_rms)
+                    continue
                 try:
                     episode_age = self.audio.playback_episode_age()
                 except Exception:
                     episode_age = float("inf")
                 path = self._energy_should_fire(mic_rms, play_rms, speech_streak, episode_age)
                 if path is not None:
-                    # Fires in every mode: text mode additionally confirms via
-                    # interims, energy mode relies on this gate alone.
                     self.metrics.count(f"barge:energy-{path}")
                     if self._streak_start_ts is not None:
                         lat_ms = (time.monotonic() - self._streak_start_ts) * 1000.0

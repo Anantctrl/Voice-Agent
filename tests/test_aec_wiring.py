@@ -151,7 +151,8 @@ def test_far_labels_do_not_gate_the_energy_decision():
 
     async def run():
         audio = _AudioWithLabels()
-        s = VoiceSessionCoordinator(audio, _VADTrue(), _STTCount(), None, None)  # type: ignore
+        s = VoiceSessionCoordinator(audio, _VADTrue(), _STTCount(), None, None,  # type: ignore
+                                    barge_in_mode="energy")
         for _ in range(10):
             s._update_echo(0.006, 0.10)   # calibrated quiet room
         s._running = True
@@ -175,7 +176,8 @@ def test_near_label_plus_loud_voice_cuts():
 
     async def run():
         audio = _AudioWithLabels()
-        s = VoiceSessionCoordinator(audio, _VADTrue(), _STTCount(), None, None)  # type: ignore
+        s = VoiceSessionCoordinator(audio, _VADTrue(), _STTCount(), None, None,  # type: ignore
+                                    barge_in_mode="energy")
         for _ in range(10):
             s._update_echo(0.006, 0.10)
         s._running = True
