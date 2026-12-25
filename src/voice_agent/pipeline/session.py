@@ -25,7 +25,7 @@ import functools
 import logging
 import time
 from collections import deque
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 
 from voice_agent.audio.device import AudioDeviceManager
 from voice_agent.audio.dsp import pcm16_rms
@@ -46,7 +46,7 @@ STOPWORDS = frozenset({
     "the", "a", "an", "to", "of", "is", "it", "in", "and", "that", "this",
     "for", "on", "are", "was", "be", "as", "at", "or", "by", "with", "from",
     "you", "we", "they", "he", "she", "i", "me", "my", "your", "our",
-    "how", "what", "why", "when", "where", "like",
+    "how", "what", "why", "when", "where", "like", "could", "please",
 })
 
 
@@ -369,9 +369,14 @@ class VoiceSessionCoordinator:
             self._cancel_turn()
 
     def _energy_confirms(self) -> bool:
-        """Is the mic currently hot enough that speech is a real voice?"""
+        """Is the mic currently hot enough that speech is a real voice?
+
+        Reads instantaneous frame RMS (`_mic_instant`), never the slow-decaying
+        `_mic_live` peak — `_mic_live` freezes across silence and let stray
+        1-word interims cut off active replies when the room was silent.
+        """
         base = self._echo_baseline
-        live = self._mic_live
+        live = self._mic_instant
         if base is not None and live >= base * self.barge_in_rise_ratio:
             return True
         return live >= self.barge_in_mic_floor * 2.0
@@ -440,7 +445,7 @@ class VoiceSessionCoordinator:
             return
         if novel:
             self._dbg(f"[barge] almost: novel={novel[:6]} ratio={ratio:.2f} "
-                      f"live={self._mic_live:.4f} base={self._echo_baseline or 0:.4f}")
+                      f"live={self._mic_instant:.4f} base={self._echo_baseline or 0:.4f}")
 
     def _expects_answer(self) -> bool:
         """Did we just ask something? A trailing '?' means short replies are
@@ -558,7 +563,25 @@ class VoiceSessionCoordinator:
         return " ".join(tail)  # digit-splits misalign counts; norm text still asks it
 
     @staticmethod
-    def _is_likely_echo(transcript: str, last_assistant: str, threshold: float = 0.6) -> bool:
+    def _is_stopword_echo_tail(transcript: str, reference: str) -> bool:
+        """True when a short utterance is pure function-word echo of our own
+        spoken line (e.g. '...handle for you?' -> 'For you.')."""
+        tw = VoiceSessionCoordinator._norm_words(transcript)
+        aw = VoiceSessionCoordinator._norm_words(reference)
+        if not tw or not aw:
+            return False
+        if any(w not in STOPWORDS for w in tw):
+            return False
+        return _contains_subseq(aw, tw)
+
+    @staticmethod
+    def _is_likely_echo(
+        transcript: str,
+        last_assistant: str,
+        threshold: float = 0.6,
+        *,
+        require_bigram_short: bool = False,
+    ) -> bool:
         """Belt-and-suspenders: drop STT results that are our own TTS echo.
 
         The mic gate (ingest loop) stops most feedback, but echo tails that
@@ -577,13 +600,27 @@ class VoiceSessionCoordinator:
         # from both sides, so short follow-ups ("include the LLM") are judged
         # on their content words alone.
         tw_c = [w for w in tw if w not in STOPWORDS]
-        aw_c_set = {w for w in aw if w not in STOPWORDS}
+        aw_c = [w for w in aw if w not in STOPWORDS]
+        aw_c_set = set(aw_c)
         if not tw_c:
             return False
         hits = sum(1 for w in tw_c
                    if VoiceSessionCoordinator._is_echo_word(w, aw_c_set))
         overlap = hits / len(tw_c)
-        return overlap >= threshold and len(tw_c) <= max(12, len(aw_c_set))
+        if overlap < threshold or len(tw_c) > max(12, len(aw_c_set)):
+            return False
+        # When idle, short commands like "I mean, switching to Grok" can share
+        # 2-3 scattered common words with a prior prompt without being echo.
+        if require_bigram_short and len(tw_c) <= 4 and overlap < 0.85:
+            has_pair = any(
+                VoiceSessionCoordinator._is_echo_word(tw_c[i], {aw_c[j]})
+                and VoiceSessionCoordinator._is_echo_word(tw_c[i + 1], {aw_c[j + 1]})
+                for i in range(len(tw_c) - 1)
+                for j in range(len(aw_c) - 1)
+            )
+            if not has_pair:
+                return False
+        return True
 
     def _trace(self, turn_id: int | None = None, **fields) -> None:
         try:
@@ -649,9 +686,15 @@ class VoiceSessionCoordinator:
             # of the exact same utterance.
             self._dbg(f"[filter] barge-confirmed: {sorted(self._barge_novel_words)[:6]}")
             self._barge_novel_words.clear()
-        if (not playing) and short and self._expects_answer():
+        if (
+            (not playing)
+            and short
+            and self._expects_answer()
+            and (echo_impossible or not self._is_stopword_echo_tail(text, reference))
+        ):
             # Answering our question ("Friday?" <- "Friday"): accept without
-            # echo/validator screening, which cannot tell answers from echo.
+            # echo/validator screening, unless it's pure function-word echo of
+            # our own trailing phrase ("...handle for you?" -> "For you.").
             self._dbg(f"[filter] answer-to-question: {text[:80]!r}")
         else:
             # Transcript validation judges the text on its own merits
@@ -685,7 +728,11 @@ class VoiceSessionCoordinator:
                     self._dbg(f"[filter] de-echoed {text[:60]!r} -> {stripped[:60]!r}")
                     text = stripped
             if (not echo_impossible) and (not barge_confirmed) and self._is_likely_echo(
-                    text, reference, threshold=0.4 if playing else 0.6):
+                    text,
+                    reference,
+                    threshold=0.4 if playing else 0.6,
+                    require_bigram_short=not playing,
+            ):
                 rescued = self._rescue_tail(text, reference)
                 if rescued:
                     self.metrics.count("turn_rescued:echo-tail")
@@ -737,9 +784,11 @@ class VoiceSessionCoordinator:
 
         async def _produce() -> None:
             nonlocal t_first_token
+            self._dbg(f"[turn] start #{active_turn_id} gen={gen_id}")
             try:
                 async for token in self.llm.stream_response(prompt):
                     if self.state.is_stale(gen_id):
+                        self._dbg(f"[turn] stale #{active_turn_id} gen={gen_id}")
                         return  # cancelled by barge-in
                     if t_first_token is None:
                         t_first_token = time.perf_counter()
@@ -754,6 +803,9 @@ class VoiceSessionCoordinator:
                     if self.state.is_stale(gen_id):
                         return
                     await phrase_q.put(phrase)
+            except asyncio.CancelledError:
+                self._dbg(f"[turn] cancelled #{active_turn_id} gen={gen_id}")
+                raise
             finally:
                 with contextlib.suppress(asyncio.QueueFull):
                     phrase_q.put_nowait(None)
@@ -844,6 +896,65 @@ class VoiceSessionCoordinator:
             else:
                 self._dbg(f"[tts] cut by barge: {phrase[:40]!r}")
         return got_audio
+
+    async def speak_proactive(
+        self, stream: AsyncIterator[str], *, wait_idle_s: float = 15.0
+    ) -> bool:
+        """Speak an unsolicited token stream (e.g. Antigravity Stop hook summary).
+
+        Waits until the current turn/playback finishes (up to ``wait_idle_s``),
+        then streams through the chunker and TTS with full barge-in and echo
+        tracking. Returns ``True`` if any phrase was spoken.
+        """
+        deadline = time.monotonic() + max(0.0, wait_idle_s)
+        while self._running and self._is_busy():
+            if time.monotonic() >= deadline:
+                self._dbg("[proactive] skipped — session stayed busy")
+                return False
+            await asyncio.sleep(0.15)
+        if not self._running:
+            return False
+
+        gen_id = self.state.new_generation()
+        chunker = AdaptiveClauseChunker()
+        spoken_parts: list[str] = []
+        self.state.status = SessionStatus.THINKING
+        self.state.current_spoken = ""
+        try:
+            async for token in stream:
+                if not self._running or self.state.is_stale(gen_id):
+                    break
+                for phrase in chunker.push(token):
+                    if self.state.is_stale(gen_id):
+                        return bool(spoken_parts)
+                    spoken_parts.append(phrase)
+                    self.state.current_spoken = " ".join(spoken_parts)
+                    await self._synthesize_and_play(phrase, gen_id)
+            if self._running and not self.state.is_stale(gen_id):
+                for phrase in chunker.flush():
+                    if self.state.is_stale(gen_id):
+                        return bool(spoken_parts)
+                    spoken_parts.append(phrase)
+                    self.state.current_spoken = " ".join(spoken_parts)
+                    await self._synthesize_and_play(phrase, gen_id)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            log.warning("proactive speech failed: %s: %s", type(e).__name__, str(e)[:160])
+        finally:
+            spoken = " ".join(spoken_parts).strip()
+            if spoken:
+                self._recent_assistant.append(spoken)
+                self.state.last_assistant_text = spoken
+            if not self.state.is_stale(gen_id):
+                self.state.status = SessionStatus.LISTENING
+                self._speech_started_ts = None
+                if spoken and self.on_assistant_text is not None:
+                    with contextlib.suppress(Exception):
+                        r = self.on_assistant_text(spoken)
+                        if asyncio.iscoroutine(r):
+                            await r
+        return bool(spoken_parts)
 
     def _enqueue_stt(self, chunk: bytes) -> None:
         """Never block the ingest loop on the network: drop oldest and count it."""

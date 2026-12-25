@@ -18,11 +18,28 @@ import asyncio
 import contextlib
 import logging
 import time
+from collections.abc import AsyncIterator
 
 from voice_agent.audio.device import AudioDeviceManager
 from voice_agent.audio.dsp import pcm16_rms
 from voice_agent.config import AgentConfig
 from voice_agent.pipeline.session import VoiceSessionCoordinator
+from voice_agent.providers.agent_bridge import (
+    AgentBackend,
+    AgentBridgeLLM,
+    DispatchDecision,
+)
+from voice_agent.providers.chat_store import (
+    SavedChat,
+    VoiceChatStore,
+    default_chat_store_path,
+)
+from voice_agent.providers.hook_receiver import (
+    AntigravityHookReceiver,
+    HookResponseEvent,
+    install_antigravity_hook,
+    uninstall_antigravity_hook,
+)
 from voice_agent.providers.llm_groq import GroqStreamingLLM
 from voice_agent.providers.stt_deepgram import DeepgramPersistentSTT
 from voice_agent.providers.tts_cartesia import create_tts_provider
@@ -115,7 +132,16 @@ async def run_check_mic(seconds: float = 5.0) -> int:
     return 0
 
 
-async def run_live(cfg: AgentConfig, debug: bool = False) -> int:
+async def run_live(cfg: AgentConfig, debug: bool = False,
+                   agent_backend: AgentBackend | None = None,
+                   workdir: str | None = None,
+                   agent_model: str | None = None,
+                   buffer_size: int | None = None,
+                   buffer_trigger: int | None = None) -> int:
+    if not cfg.deepgram_api_key.strip():
+        print("Config error: DEEPGRAM_API_KEY is required for live voice mode.")
+        print("Set DEEPGRAM_API_KEY in .env, or use --text mode (only needs GROQ_API_KEY).")
+        return 2
     audio = AudioDeviceManager(sample_rate=cfg.sample_rate, frame_size=cfg.frame_size,
                                input_device=cfg.input_device, output_device=cfg.output_device)
     if cfg.aec_enabled:
@@ -126,9 +152,76 @@ async def run_live(cfg: AgentConfig, debug: bool = False) -> int:
                          SpeakerClassifier())
         print(f"{DIM} AEC on ({cfg.aec_backend}): mic cleaned, labels in telemetry.{RESET}")
     vad = SileroVADONNX(model_path=cfg.vad_model_path, threshold=cfg.vad_threshold)
-    llm = GroqStreamingLLM(api_key=cfg.groq_api_key, model=cfg.groq_model,
-                           system_prompt=cfg.system_prompt,
-                           temperature=cfg.llm_temperature, max_tokens=cfg.llm_max_tokens)
+    groq_llm = GroqStreamingLLM(api_key=cfg.groq_api_key, model=cfg.groq_model,
+                                system_prompt=cfg.system_prompt,
+                                temperature=cfg.llm_temperature, max_tokens=cfg.llm_max_tokens)
+    active_backend: AgentBackend = agent_backend or cfg.agent_backend
+    active_workdir = workdir if workdir is not None else cfg.agent_workdir
+
+    def show_raw_response(name: str, text: str) -> None:
+        print(f"\n{CYAN}[{name} full response]{RESET}\n{text}\n")
+
+    def show_backend_change(name: AgentBackend) -> None:
+        print(f"\n{YELLOW}[bridge] active backend -> {name}{RESET}")
+
+    def show_dispatch_decision(name: str, decision: DispatchDecision, text: str) -> None:
+        print(
+            f"{DIM}[bridge] {name} gate score={decision.score:.2f} "
+            f"-> {decision.action} ({decision.reason}): {text[:80]!r}{RESET}"
+        )
+
+    def show_model_change(name: AgentBackend, model: str) -> None:
+        print(f"\n{YELLOW}[bridge] {name} model -> {model}{RESET}")
+
+    def show_buffer_event(msg: str) -> None:
+        print(f"{DIM}[buffer] {msg}{RESET}")
+
+    def show_chats_list(chats: list[SavedChat]) -> None:
+        print(f"\n{CYAN}[saved chats]{RESET}")
+        for idx, c in enumerate(chats, start=1):
+            print(f"  {idx}. {c.chat_id} [{c.backend}/{c.model or 'default'}] {c.title}")
+
+    models_cfg = {
+        "antigravity": cfg.agent_model_antigravity,
+        "claude": cfg.agent_model_claude,
+        "opencode": cfg.agent_model_opencode,
+    }
+    if agent_model and active_backend in models_cfg:
+        models_cfg[active_backend] = agent_model
+
+    store_path = cfg.agent_chat_store_path or default_chat_store_path()
+    chat_store = VoiceChatStore(path=store_path)
+
+    hook_tasks: set[asyncio.Task[bool]] = set()
+
+    def _schedule_proactive(stream: AsyncIterator[str]) -> None:
+        task = asyncio.create_task(session.speak_proactive(stream))
+        hook_tasks.add(task)
+        task.add_done_callback(hook_tasks.discard)
+
+    llm = AgentBridgeLLM(
+        groq_llm,
+        backend=active_backend,
+        summary_prompt_template=cfg.voice_summary_prompt,
+        workdir=active_workdir,
+        timeout_s=cfg.agent_timeout_s,
+        max_summary_chars=cfg.agent_summary_max_chars,
+        models=models_cfg,
+        buffer_capacity=buffer_size if buffer_size is not None else cfg.agent_buffer_capacity,
+        buffer_trigger_count=buffer_trigger if buffer_trigger is not None else cfg.agent_buffer_trigger_count,
+        buffer_max_wait_s=cfg.agent_buffer_max_wait_s,
+        chat_store=chat_store,
+        enable_llm_router=cfg.agent_llm_router,
+        auto_fallback_to_groq=cfg.agent_auto_fallback,
+        gemini_api_key=cfg.gemini_api_key,
+        on_raw_response=show_raw_response,
+        on_backend_change=show_backend_change,
+        on_model_change=show_model_change,
+        on_dispatch_decision=show_dispatch_decision,
+        on_buffer_event=show_buffer_event,
+        on_chats_list=show_chats_list,
+        on_unsolicited_summary=_schedule_proactive,
+    )
     tts = create_tts_provider(cfg)
 
     # Debug sink is the logger itself: single lines via logging (the old
@@ -178,11 +271,32 @@ async def run_live(cfg: AgentConfig, debug: bool = False) -> int:
                                      on_telemetry=print_telemetry)
 
     print(f"{CYAN}Listening — speak anytime (barge-in enabled). Ctrl+C to quit.{RESET}")
-    print(f"{DIM} LLM={cfg.groq_model} STT={cfg.deepgram_model} "
+    print(f"{DIM} AGENT={active_backend} MODEL={models_cfg.get(active_backend) or cfg.groq_model} "
+          f"LLM={cfg.groq_model} STT={cfg.deepgram_model} "
           f"TTS={cfg.tts_provider} VAD_thr={cfg.vad_threshold} "
-          f"AEC={'on' if cfg.aec_enabled else 'off'}{RESET}")
+          f"AEC={'on' if cfg.aec_enabled else 'off'} "
+          f"BUF={llm.response_buffer.trigger_count}/{llm.response_buffer.capacity}{RESET}")
+    print(f"{DIM} Voice cmds: 'switch to opencode/claude/antigravity/groq', "
+          "'switch model to ...', 'cancel the request', 'delete the chat', "
+          "'delete all chats', 'list chats', 'select number N', 'listen to all chats', "
+          f"'connection status', 'check buffer'.{RESET}")
+    hook_receiver: AntigravityHookReceiver | None = None
+    if cfg.agent_hook_enabled:
+        def _on_hook(evt: HookResponseEvent) -> None:
+            llm.receive_hook_event(evt)
+
+        hook_receiver = AntigravityHookReceiver(
+            _on_hook,
+            port=cfg.agent_hook_port,
+            endpoint_path=cfg.agent_hook_endpoint_path or None,
+        )
+
     stop_event = asyncio.Event()
     try:
+        if hook_receiver is not None:
+            hook_url = await hook_receiver.start()
+            llm.hook_listening_url = hook_url
+            print(f"{DIM} [hook] listening at {hook_url} (Antigravity Stop hook ready){RESET}")
         await session.start()
         await stop_event.wait()
     except asyncio.CancelledError:
@@ -190,6 +304,15 @@ async def run_live(cfg: AgentConfig, debug: bool = False) -> int:
         # is only raised on a second one), so shut down here.
         print("\nShutting down...")
     finally:
+        llm.hook_listening_url = ""
+        for t in list(hook_tasks):
+            t.cancel()
+        if hook_tasks:
+            with contextlib.suppress(Exception):
+                await asyncio.gather(*hook_tasks, return_exceptions=True)
+        if hook_receiver is not None:
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(hook_receiver.stop(), 2.0)
         try:
             await asyncio.wait_for(session.stop(), 3.0)
         except Exception as e:
@@ -197,16 +320,169 @@ async def run_live(cfg: AgentConfig, debug: bool = False) -> int:
     return 0
 
 
+async def run_text(
+    cfg: AgentConfig,
+    *,
+    agent_backend: AgentBackend | None = None,
+    workdir: str | None = None,
+    agent_model: str | None = None,
+    buffer_size: int | None = None,
+    buffer_trigger: int | None = None,
+    input_fn=input,
+) -> int:
+    """Interactive typed-text mode (works with zero mic/STT/TTS and even when Antigravity is off)."""
+    groq_llm = GroqStreamingLLM(
+        api_key=cfg.groq_api_key,
+        model=cfg.groq_model,
+        system_prompt=cfg.system_prompt,
+        temperature=cfg.llm_temperature,
+        max_tokens=cfg.llm_max_tokens,
+    )
+    active_backend: AgentBackend = agent_backend or cfg.agent_backend
+    active_workdir = workdir if workdir is not None else cfg.agent_workdir
+    models_cfg = {
+        "antigravity": cfg.agent_model_antigravity,
+        "claude": cfg.agent_model_claude,
+        "opencode": cfg.agent_model_opencode,
+    }
+    if agent_model and active_backend in models_cfg:
+        models_cfg[active_backend] = agent_model
+
+    store_path = cfg.agent_chat_store_path or default_chat_store_path()
+    chat_store = VoiceChatStore(path=store_path)
+    hook_tasks: set[asyncio.Task[None]] = set()
+
+    def _show_raw(name: str, text: str) -> None:
+        print(f"\n{CYAN}[{name} full response]{RESET}\n{text}\n")
+
+    def _show_chats(chats: list[SavedChat]) -> None:
+        print(f"\n{CYAN}[saved chats]{RESET}")
+        for idx, c in enumerate(chats, start=1):
+            print(f"  {idx}. {c.chat_id} [{c.backend}/{c.model or 'default'}] {c.title}")
+
+    async def _print_stream(stream: AsyncIterator[str]) -> None:
+        parts: list[str] = []
+        async for tok in stream:
+            parts.append(tok)
+        text = "".join(parts).strip()
+        if text:
+            print(f"\n{GREEN}assistant:{RESET} {text}")
+
+    def _on_unsolicited(stream: AsyncIterator[str]) -> None:
+        t = asyncio.create_task(_print_stream(stream))
+        hook_tasks.add(t)
+        t.add_done_callback(hook_tasks.discard)
+
+    llm = AgentBridgeLLM(
+        groq_llm,
+        backend=active_backend,
+        summary_prompt_template=cfg.voice_summary_prompt,
+        workdir=active_workdir,
+        timeout_s=cfg.agent_timeout_s,
+        max_summary_chars=cfg.agent_summary_max_chars,
+        models=models_cfg,
+        buffer_capacity=buffer_size if buffer_size is not None else cfg.agent_buffer_capacity,
+        buffer_trigger_count=buffer_trigger if buffer_trigger is not None else cfg.agent_buffer_trigger_count,
+        buffer_max_wait_s=cfg.agent_buffer_max_wait_s,
+        chat_store=chat_store,
+        enable_llm_router=cfg.agent_llm_router,
+        auto_fallback_to_groq=cfg.agent_auto_fallback,
+        gemini_api_key=cfg.gemini_api_key,
+        on_raw_response=_show_raw,
+        on_backend_change=lambda name: print(f"{YELLOW}[bridge] active backend -> {name}{RESET}"),
+        on_model_change=lambda name, m: print(f"{YELLOW}[bridge] {name} model -> {m}{RESET}"),
+        on_buffer_event=lambda msg: print(f"{DIM}[buffer] {msg}{RESET}"),
+        on_chats_list=_show_chats,
+        on_unsolicited_summary=_on_unsolicited,
+    )
+    hook_receiver: AntigravityHookReceiver | None = None
+    if cfg.agent_hook_enabled:
+        def _on_hook(evt: HookResponseEvent) -> None:
+            llm.receive_hook_event(evt)
+
+        hook_receiver = AntigravityHookReceiver(
+            _on_hook,
+            port=cfg.agent_hook_port,
+            endpoint_path=cfg.agent_hook_endpoint_path or None,
+        )
+    print(f"{CYAN}Text mode ready (no mic required; Groq answers automatically if Antigravity is off). Type 'quit' to exit.{RESET}")
+    try:
+        if hook_receiver is not None:
+            hook_url = await hook_receiver.start()
+            llm.hook_listening_url = hook_url
+            print(f"{DIM} [hook] listening at {hook_url}{RESET}")
+        while True:
+            try:
+                line = await asyncio.to_thread(input_fn, "you> ")
+            except (EOFError, KeyboardInterrupt):
+                break
+            user_text = (line or "").strip()
+            if not user_text:
+                continue
+            if user_text.lower() in {"exit", "quit", ":q"}:
+                break
+            parts: list[str] = []
+            async for tok in llm.stream_response(user_text):
+                parts.append(tok)
+            spoken = "".join(parts).strip()
+            if spoken:
+                print(f"{GREEN}assistant:{RESET} {spoken}")
+                llm.commit_assistant(spoken)
+    finally:
+        llm.hook_listening_url = ""
+        for t in list(hook_tasks):
+            t.cancel()
+        if hook_tasks:
+            with contextlib.suppress(Exception):
+                await asyncio.gather(*hook_tasks, return_exceptions=True)
+        if hook_receiver is not None:
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(hook_receiver.stop(), 2.0)
+        with contextlib.suppress(Exception):
+            await llm.aclose()
+    return 0
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="voice-agent-v2 terminal runner")
     ap.add_argument("--list-devices", action="store_true")
     ap.add_argument("--no-audio", action="store_true")
+    ap.add_argument("--text", action="store_true",
+                    help="interactive typed-text mode (no mic/STT/TTS needed; auto-falls back to Groq when Antigravity is off)")
+    ap.add_argument("--install-hook", action="store_true",
+                    help="install/update the Antigravity Stop hook in ~/.gemini/config/hooks.json for this checkout")
+    ap.add_argument("--uninstall-hook", action="store_true",
+                    help="remove only the voice-agent-bridge Stop hook from ~/.gemini/config/hooks.json")
     ap.add_argument("--debug", action="store_true",
                     help="mic/STT health + drop-reason logs (use when turns go missing)")
     ap.add_argument("--check-mic", action="store_true",
                     help="5 s mic self-test, no cloud keys needed")
     ap.add_argument("--mic-seconds", type=float, default=5.0)
+    ap.add_argument("--agent", choices=["groq", "antigravity", "claude", "opencode"],
+                    default=None, help="active backend (Groq always handles selective voice summaries)")
+    ap.add_argument("--model", default=None,
+                    help="initial model override for the active --agent")
+    ap.add_argument("--buffer-size", type=int, default=None,
+                    help="circular response buffer capacity (default 16)")
+    ap.add_argument("--buffer-trigger", type=int, default=None,
+                    help="pending responses required before triggering Groq summary (default 1)")
+    ap.add_argument("--workdir", default=None,
+                    help="working directory for coding agents (opencode/claude/antigravity)")
     args = ap.parse_args()
+    if args.install_hook:
+        try:
+            target, cmd = install_antigravity_hook()
+        except FileNotFoundError as e:
+            print(f"Hook install failed: {e}")
+            return 2
+        print(f"{GREEN}Installed Antigravity Stop hook:{RESET} {target}")
+        print(f"  command: {cmd}")
+        print("Restart/reload Antigravity if hooks are already cached.")
+        return 0
+    if args.uninstall_hook:
+        removed = uninstall_antigravity_hook()
+        print("Removed voice-agent-bridge hook." if removed else "Hook was not installed.")
+        return 0
     if args.list_devices:
         print(AudioDeviceManager.list_devices())
         return 0
@@ -220,10 +496,22 @@ def main() -> int:
         return 2
     if args.no_audio:
         return asyncio.run(run_no_audio(cfg))
+    if args.text:
+        return asyncio.run(run_text(cfg,
+                                    agent_backend=args.agent,
+                                    workdir=args.workdir,
+                                    agent_model=args.model,
+                                    buffer_size=args.buffer_size,
+                                    buffer_trigger=args.buffer_trigger))
     from voice_agent.observability.logging import configure_logging
     configure_logging(debug=args.debug)
     try:
-        return asyncio.run(run_live(cfg, debug=args.debug))
+        return asyncio.run(run_live(cfg, debug=args.debug,
+                                    agent_backend=args.agent,
+                                    workdir=args.workdir,
+                                    agent_model=args.model,
+                                    buffer_size=args.buffer_size,
+                                    buffer_trigger=args.buffer_trigger))
     except KeyboardInterrupt:
         return 130
 

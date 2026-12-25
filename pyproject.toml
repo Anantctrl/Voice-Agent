@@ -25,6 +25,9 @@ dev = [
     "mypy",
 ]
 
+[project.scripts]
+voice-agent = "voice_agent.main:main"
+
 [build-system]
 requires = ["setuptools>=61"]
 build-backend = "setuptools.build_meta"
@@ -50,6 +53,8 @@ module = [
     "colorama.*",
     "pywebrtc_audio",
     "pywebrtc_audio.*",
+    "google",
+    "google.*",
 ]
 ignore_missing_imports = true
 
