@@ -26,14 +26,6 @@ class DoubleTalkDetector:
     def reset(self) -> None:
         return None
 
-    def observe(self, mic_vec, err_vec) -> float:
-        """Accepted for interface compatibility; no internal state to update."""
-        return 0.0
-
-    def xi(self) -> float:
-        """Correlation statistic placeholder (see module docstring)."""
-        return 0.0
-
     def is_double_talk(self, mic_rms: float, ref_rms: float, res_rms: float,
                        last_label: str | None = None) -> bool:
         """True -> freeze coefficients this frame (keep filtering)."""

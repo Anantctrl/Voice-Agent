@@ -17,12 +17,10 @@ import argparse
 import asyncio
 import contextlib
 import logging
-import sys
 import time
 
-sys.path.insert(0, "src")
-
 from voice_agent.audio.device import AudioDeviceManager
+from voice_agent.audio.dsp import pcm16_rms
 from voice_agent.config import AgentConfig
 from voice_agent.pipeline.session import VoiceSessionCoordinator
 from voice_agent.providers.llm_groq import GroqStreamingLLM
@@ -73,7 +71,6 @@ async def run_no_audio(cfg: AgentConfig) -> int:
 
 async def run_check_mic(seconds: float = 5.0) -> int:
     """Mic self-test: no cloud keys needed. Proves capture + VAD locally."""
-    import numpy as _np
     print(f"{CYAN}Mic self-test: speak for {seconds:.0f}s — bars should jump with your voice.{RESET}")
     audio = AudioDeviceManager()
     loop = asyncio.get_running_loop()
@@ -102,8 +99,7 @@ async def run_check_mic(seconds: float = 5.0) -> int:
                 print(f"{YELLOW}no mic frames for 1s — wrong device or muted mic. Run --list-devices.{RESET}")
                 return 3
             frames += 1
-            s = _np.frombuffer(chunk, dtype=_np.int16).astype(_np.float32)
-            rms = float(_np.sqrt(_np.mean(s * s)) / 32768.0)
+            rms = pcm16_rms(chunk)
             peak = max(peak, rms)
             bar = "#" * min(40, int(rms * 400))
             speech = ""

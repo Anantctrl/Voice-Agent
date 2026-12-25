@@ -46,11 +46,9 @@ class DeepgramPersistentSTT:
         self.on_interim = None  # optional sync/async hook(text)
         self.on_speech_started = None  # optional sync/async hook() for SpeechStarted
         self.log_debug = log_debug
-        # Health counters: interim vs committed turns + last error. If the
+        # Health counters: committed turns + last error. If the
         # user sees interim but no replies, the stall is downstream (LLM);
         # if neither appears, it's mic capture or this socket.
-        self.interim_count = 0
-        self.final_count = 0
         self.turn_count = 0
         self.last_error: str | None = None
         self.reconnects = 0
@@ -164,9 +162,6 @@ class DeepgramPersistentSTT:
                 if text and is_final:
                     self._current_parts.append(text)
                     self._current_confs.append(conf)
-                    self.final_count += 1
-                if text and not speech_final:
-                    self.interim_count += 1
                 if self.on_interim is not None and text and not speech_final:
                     try:
                         r = self.on_interim(text)

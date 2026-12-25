@@ -15,6 +15,8 @@ from __future__ import annotations
 
 import numpy as np
 
+from voice_agent.audio.dsp import array_rms
+
 
 class WebRtcAec:
     """AEC3 echo canceller (needs ``pip install pywebrtc-audio``)."""
@@ -35,10 +37,7 @@ class WebRtcAec:
 
     @staticmethod
     def _rms(x: np.ndarray) -> float:
-        x = np.asarray(x, dtype=np.float64)
-        if x.size == 0:
-            return 0.0
-        return float(np.sqrt(np.mean(x * x)) / 32768.0)
+        return array_rms(x)
 
     def process_frame(self, mic: np.ndarray, ref: np.ndarray,
                       adapt: bool = True) -> tuple[np.ndarray, dict]:

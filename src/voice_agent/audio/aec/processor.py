@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import numpy as np
 
+from voice_agent.audio.dsp import array_rms
+
 
 class FrameProcessor:
     def __init__(self, canceller, classifier, double_talk=None, monitor=None,
@@ -28,17 +30,13 @@ class FrameProcessor:
 
     @staticmethod
     def _rms(a: np.ndarray) -> float:
-        a = np.asarray(a, dtype=np.float64)
-        if a.size == 0:
-            return 0.0
-        return float(np.sqrt(np.mean(a * a)) / 32768.0)
+        return array_rms(a)
 
     def process(self, mic_bytes: bytes, ref_bytes: bytes):
         mic = np.frombuffer(self._fit(mic_bytes), dtype=np.int16)
         ref = np.frombuffer(self._fit(ref_bytes), dtype=np.int16)
-        # Freeze on classifier DOUBLE, or on detector evidence (Geigel +
-        # normalized mic-error correlation) from the previous frame's
-        # residual. First frame has no residual yet: label rule only.
+        # Freeze on classifier DOUBLE, or on Geigel residual-vs-reference
+        # evidence from the previous frame. First frame has no residual yet.
         adapt = self._last_label != "DOUBLE"
         dt_detail: str | None = None
         if adapt and self.double_talk is not None and self._prev_res_rms is not None:
@@ -47,19 +45,10 @@ class FrameProcessor:
                         self._rms(mic), self._rms(ref), self._prev_res_rms,
                         self._last_label):
                     adapt = False
-                    dt_detail = "geigel_or_corr"
+                    dt_detail = "geigel"
             except Exception:
                 pass
         clean, info = self.canceller.process_frame(mic, ref, adapt=adapt)
-        # Feed this frame's (mic, error) into the correlation statistics for
-        # the NEXT frame's decision.
-        observe = getattr(self.double_talk, "observe", None)
-        if callable(observe):
-            try:
-                err = mic.astype(np.float64) - clean.astype(np.float64)
-                observe(mic, err)
-            except Exception:
-                pass
         decision = None
         if self.classifier is not None:
             try:

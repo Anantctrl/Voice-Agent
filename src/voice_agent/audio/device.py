@@ -36,7 +36,7 @@ try:
 except Exception:  # pragma: no cover - import-time guard for CI without PortAudio
     sd = None  # type: ignore
 
-from voice_agent.audio.ring_buffer import PlaybackRingBuffer
+from voice_agent.audio.dsp import array_rms, pcm16_rms
 
 if TYPE_CHECKING:  # avoids importing AEC (numpy) until enable_aec
     from voice_agent.audio.aec.processor import FrameProcessor
@@ -129,7 +129,6 @@ class AudioDeviceManager:
         # mic callback never overflows into drop-oldest gaps for Deepgram.
         self.input_queue: asyncio.Queue[bytes] = asyncio.Queue(maxsize=64)
         self.output_queue = HybridPlaybackQueue(maxsize=256)
-        self.ring = PlaybackRingBuffer()
 
         # Spillover buffer: TTS chunks (e.g. 33 KB) are much larger than one
         # DAC frame (1024 B). Without this, only the first frame per chunk
@@ -143,8 +142,6 @@ class AudioDeviceManager:
         self.input_overflows = 0
         self.input_queue_drops = 0
         self.input_frames = 0
-        self.played_frames = 0
-        self.dropped_surplus_bytes = 0
         # Last time a non-silent frame was drained (monotonic). Used by
         # is_playing() so the mic gate holds through short queue gaps and
         # releases ~300 ms after audio truly ends (tail, not head, clipping).
@@ -163,7 +160,6 @@ class AudioDeviceManager:
         # clean frames + speaker labels flow to the event loop. Callbacks stay
         # allocation-light; pairing is 1:1 at frame cadence (taps absorb drift).
         self._aec: Any = None
-        self._aec_classifier = None
         self._aec_thread: threading.Thread | None = None
         self._aec_stop = threading.Event()
         self._aec_failed = False
@@ -208,7 +204,6 @@ class AudioDeviceManager:
                 frame = bytes(buf[:take])
                 outdata[:take] = frame
                 del buf[:take]
-                self.played_frames += 1
                 # Any real (possibly silent-padded) playout counts, but the
                 # tail timer only extends while we still hold audio: pending
                 # or queued data existed this callback.
@@ -218,11 +213,7 @@ class AudioDeviceManager:
                 self._last_play_ts = _now
                 # Loudness estimate for echo-resistant barge-in. Tiny
                 # (512-sample) int16 RMS; cheap enough for the audio thread.
-                try:
-                    samples = np.frombuffer(frame, dtype=np.int16).astype(np.float32)
-                    rms = float(np.sqrt(np.mean(samples * samples)) / 32768.0)
-                except Exception:
-                    rms = 0.0
+                rms = pcm16_rms(frame)
                 if rms > self._play_rms:
                     self._play_rms = rms
                 else:
@@ -272,7 +263,6 @@ class AudioDeviceManager:
         if self._in_stream is not None:
             raise RuntimeError("enable_aec must be called before start()")
         self._aec = canceller
-        self._aec_classifier = classifier
         if double_talk is None or monitor is None:
             from voice_agent.audio.aec.double_talk import DoubleTalkDetector
             from voice_agent.audio.aec.echo_detector import EchoPathMonitor
@@ -333,8 +323,7 @@ class AudioDeviceManager:
         clean, decision, info = self._processor.process(mic_bytes, ref_bytes)
         if not info.get("bypassed", False):
             mic_a = np.frombuffer(mic_bytes, dtype=np.int16)
-            mic_rms = (float(np.sqrt(np.mean(mic_a.astype(np.float64) ** 2)) / 32768.0)
-                       if mic_a.size else 0.0)
+            mic_rms = array_rms(mic_a)
             erle = float(info.get("erle_db", 0.0)) if mic_rms >= 0.004 else None
             with self._label_lock:
                 if erle is not None:
@@ -523,14 +512,9 @@ class AudioDeviceManager:
                 "overflows": self.input_overflows,
                 "queue_drops": self.input_queue_drops}
 
-    async def play_pcm(self, chunk: bytes) -> None:
-        """Async producer helper used by the orchestrator."""
-        await self.output_queue.put(chunk)
-
     def clear_playback(self) -> None:
         """Instant flush on barge-in. Callable from any thread."""
         self.output_queue.clear()
-        self.ring.clear()
         with self._pending_lock:
             self._pending.clear()
             self._last_play_ts = 0.0

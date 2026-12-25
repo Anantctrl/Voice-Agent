@@ -40,8 +40,6 @@ class AgentConfig(BaseSettings):
     # ---- VAD ----
     vad_model_path: str = "silero_vad.onnx"
     vad_threshold: float = 0.5
-    min_silence_duration_ms: int = 80  # DO NOT set higher than 100 ms
-    speech_pad_ms: int = 30
     barge_in_frames: int = 2  # 2 frames = 64 ms confirmation
     # Echo-resistant barge-in tuning (see VoiceSessionCoordinator). In hot
     # rooms (speaker echo rides >3x baseline) the sustained path needs a high

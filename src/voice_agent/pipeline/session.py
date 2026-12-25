@@ -23,16 +23,17 @@ import asyncio
 import contextlib
 import functools
 import logging
-import re
 import time
 from collections import deque
 from collections.abc import Awaitable, Callable
 
 from voice_agent.audio.device import AudioDeviceManager
+from voice_agent.audio.dsp import pcm16_rms
 from voice_agent.observability.metrics import Metrics
 from voice_agent.observability.tracing import build_turn_record, new_session_id
 from voice_agent.pipeline.chunker import AdaptiveClauseChunker
 from voice_agent.pipeline.state import SessionState, SessionStatus
+from voice_agent.pipeline.validator import TranscriptValidator
 from voice_agent.vad.onnx_vad import SileroVADONNX
 
 log = logging.getLogger("voice_agent.session")
@@ -46,9 +47,6 @@ STOPWORDS = frozenset({
     "for", "on", "are", "was", "be", "as", "at", "or", "by", "with", "from",
     "you", "we", "they", "he", "she", "i", "me", "my", "your", "our",
 })
-
-_DIGIT_ALPHA_SPLIT_RE = re.compile(r"(?<=\d)(?=[a-z])|(?<=[a-z])(?=\d)")
-_NON_ALNUM_RE = re.compile(r"[^a-z0-9 ]+")
 
 
 @functools.lru_cache(maxsize=4096)
@@ -142,7 +140,6 @@ class VoiceSessionCoordinator:
         self.barge_in_mode = barge_in_mode
         self.barge_in_min_novel_words = barge_in_min_novel_words
         self.barge_in_min_novel_ratio = barge_in_min_novel_ratio
-        from voice_agent.pipeline.validator import TranscriptValidator
         self.validator = TranscriptValidator(
             min_single_confidence=validator_min_confidence,
             barge_window_s=validator_barge_window_s,
@@ -153,7 +150,6 @@ class VoiceSessionCoordinator:
         self._stt_q: asyncio.Queue[bytes] = asyncio.Queue(maxsize=32)
         self._stt_task: asyncio.Task | None = None
         self._warm_task: asyncio.Task | None = None
-        self.stt_send_timeouts = 0
         self.stt_q_drops = 0
         self._echo_baseline: float | None = None
         self._coupling: float | None = None
@@ -166,12 +162,10 @@ class VoiceSessionCoordinator:
         self._mic_rms_peak = 0.0
         self._mic_window_n = 0
         self._last_mic_log_ts = time.monotonic()
-        self._last_chunk_ts = time.monotonic()
         self._watchdog_fired = False
         self.state = SessionState()
         self.session_id = new_session_id()
         self.metrics = Metrics()
-        self._pending_trace: dict | None = None
         self._turn_traces: dict[int, dict] = {}
         self.active_tasks: set[asyncio.Task] = set()
         self._ingest_task: asyncio.Task | None = None
@@ -182,16 +176,7 @@ class VoiceSessionCoordinator:
     @staticmethod
     def _rms16(chunk: bytes) -> float:
         """RMS loudness of a 16-bit mono PCM frame, 0..1."""
-        if not chunk:
-            return 0.0
-        try:
-            import numpy as _np
-            s = _np.frombuffer(chunk, dtype=_np.int16).astype(_np.float32)
-            if s.size == 0:
-                return 0.0
-            return float(_np.sqrt(_np.mean(s * s)) / 32768.0)
-        except Exception:
-            return 0.0
+        return pcm16_rms(chunk)
 
     def _update_echo(self, mic_rms: float, play_rms: float) -> None:
         """Adapt echo baseline + digital coupling on non-triggered frames."""
@@ -271,18 +256,13 @@ class VoiceSessionCoordinator:
     async def start(self) -> None:
         loop = asyncio.get_running_loop()
         # Audio streams started on the running loop for call_soon_threadsafe.
-        try:
-            self.audio.start(loop)
-        except TypeError:
-            # Back-compat if a device-bound start_with_devices is needed.
-            self.audio.start(loop)
+        self.audio.start(loop)
         # Wire STT callback BEFORE connect only when the caller didn't supply one,
         # so custom wrappers (e.g. from main.py) are preserved.
         if getattr(self.stt, "on_turn_complete", None) is None:
             with contextlib.suppress(Exception):
                 self.stt.on_turn_complete = self.on_turn_complete  # type: ignore
         self._running = True
-        self._last_chunk_ts = time.monotonic()
         # Consumers first: frames arriving during connect must be drained at
         # line rate, never accumulate into a stale backlog for turn 1.
         self._ingest_task = asyncio.create_task(self._audio_ingest_loop(), name="mic-ingest")
@@ -304,7 +284,6 @@ class VoiceSessionCoordinator:
                 break
         if n:
             self._dbg(f"[mic] flushed {n} stale frames ({reason})")
-        self._last_chunk_ts = time.monotonic()
         return n
 
     async def _warmup_providers(self) -> None:
@@ -494,13 +473,7 @@ class VoiceSessionCoordinator:
 
     @staticmethod
     def _norm_words(s: str) -> list[str]:
-        s = s.lower()
-        # Split attached numbers/letters ("8am" -> "8 am") and strip
-        # punctuation ("block." -> "block") so STT/TTS formatting
-        # differences don't hide the overlap.
-        s = _DIGIT_ALPHA_SPLIT_RE.sub(" ", s)
-        s = _NON_ALNUM_RE.sub(" ", s)
-        return s.split()
+        return TranscriptValidator.norm_words(s)
 
     @staticmethod
     def _strip_echo_prefix(transcript: str, last_assistant: str) -> str:
@@ -620,13 +593,10 @@ class VoiceSessionCoordinator:
             tid = self.state.turn_count if turn_id is None else turn_id
             rec = build_turn_record(self.session_id, tid, **fields)
             if fields.get("committed"):
-                self._pending_trace = rec
                 self._turn_traces[tid] = rec
                 # Keep trace map bounded even if turns are cancelled abruptly.
                 while len(self._turn_traces) > 16:
                     self._turn_traces.pop(next(iter(self._turn_traces)))
-            else:
-                self._pending_trace = rec
             self._dbg(f"[trace] {rec}")
         except Exception:
             pass
@@ -746,19 +716,19 @@ class VoiceSessionCoordinator:
             nonlocal t_first_token
             try:
                 async for token in self.llm.stream_response(prompt):
-                    if gen_id != self.state.generation_id:
+                    if self.state.is_stale(gen_id):
                         return  # cancelled by barge-in
                     if t_first_token is None:
                         t_first_token = time.perf_counter()
                         self.state.mark("T_first_token", t_first_token)
                     for phrase in chunker.push(token):
-                        if gen_id != self.state.generation_id:
+                        if self.state.is_stale(gen_id):
                             return
                         await phrase_q.put(phrase)
                 if "T_llm_done" not in self.state.t:
                     self.state.mark("T_llm_done", time.perf_counter())
                 for phrase in chunker.flush():
-                    if gen_id != self.state.generation_id:
+                    if self.state.is_stale(gen_id):
                         return
                     await phrase_q.put(phrase)
             finally:
@@ -771,7 +741,7 @@ class VoiceSessionCoordinator:
                 phrase = await phrase_q.get()
                 if phrase is None:
                     break
-                if gen_id != self.state.generation_id:
+                if self.state.is_stale(gen_id):
                     return
                 assistant_parts.append(phrase)
                 self.state.current_spoken = " ".join(assistant_parts)
@@ -781,7 +751,7 @@ class VoiceSessionCoordinator:
                 if t_first_audio is None and played:
                     t_first_audio = time.perf_counter()
                     self.state.mark("T_first_audio", t_first_audio)
-                if gen_id != self.state.generation_id:
+                if self.state.is_stale(gen_id):
                     return
             # Propagate any producer exception cleanly.
             await producer
@@ -806,7 +776,7 @@ class VoiceSessionCoordinator:
                         commit(spoken)
                     except Exception:
                         log.exception("history commit failed")
-            if gen_id == self.state.generation_id:
+            if not self.state.is_stale(gen_id):
                 self.state.status = SessionStatus.LISTENING
                 self._speech_started_ts = None
                 full = spoken
@@ -825,10 +795,6 @@ class VoiceSessionCoordinator:
                         ttfa_ms = (aud - end) * 1000.0
                         self.metrics.sample("ttfa_ms", ttfa_ms)
                         rec = self._turn_traces.pop(active_turn_id, None)
-                        if rec is None and (self._pending_trace is not None
-                                            and self._pending_trace.get("turn_id") == active_turn_id):
-                            rec = self._pending_trace
-                            self._pending_trace = None
                         if rec is not None:
                             rec["ttfa_ms"] = round(ttfa_ms, 1)
                             self._dbg(f"[trace] final {rec}")
@@ -840,7 +806,7 @@ class VoiceSessionCoordinator:
         got_audio = False
         try:
             async for pcm in self.tts.synthesize_stream(phrase):
-                if gen_id != self.state.generation_id:
+                if self.state.is_stale(gen_id):
                     return got_audio  # stale chunk — drop silently
                 if pcm:
                     await self.audio.output_queue.put(pcm)
@@ -850,7 +816,7 @@ class VoiceSessionCoordinator:
         except Exception as e:
             log.warning("tts synthesize failed: %s: %s", type(e).__name__, str(e)[:160])
         if not got_audio:
-            if gen_id == self.state.generation_id:
+            if not self.state.is_stale(gen_id):
                 log.warning("tts produced no audio for phrase %r", phrase[:40])
             else:
                 self._dbg(f"[tts] cut by barge: {phrase[:40]!r}")
@@ -921,7 +887,6 @@ class VoiceSessionCoordinator:
                     continue
                 self._watchdog_fired = False
                 now = time.monotonic()
-                self._last_chunk_ts = now
                 # Always stream to STT first: VAD must never serialize behind
                 # Deepgram, and Deepgram must never wait on VAD. Echo is
                 # handled by the energy gate below + transcript suppression.
@@ -951,7 +916,7 @@ class VoiceSessionCoordinator:
                                   f"q={ist.get('queue_depth', '?')} frames={ist.get('frames', '?')} "
                                   f"ovf={ist.get('overflows', '?')} qdrop={ist.get('queue_drops', '?')} "
                                   f"stt_q={self._stt_q.qsize()} stt_drop={self.stt_q_drops} "
-                                  f"stt_to={self.stt_send_timeouts} stt_turns={getattr(self.stt, 'turn_count', '?')}{_ae}")
+                                  f"stt_turns={getattr(self.stt, 'turn_count', '?')}{_ae}")
                         self._mic_rms_sum = 0.0
                         self._mic_rms_peak = 0.0
                         self._mic_window_n = 0

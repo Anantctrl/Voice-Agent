@@ -25,8 +25,6 @@ MODEL_URLS = [
     "https://huggingface.co/runanywhere/silero-vad-v5/resolve/main/silero_vad.onnx",
     "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx",
 ]
-MODEL_URL_V5 = MODEL_URLS[0]
-MODEL_URL_MASTER = MODEL_URLS[1]
 
 
 def ensure_model(model_path: str) -> str:
@@ -113,8 +111,7 @@ class SileroVADONNX:
         out, *rest = self.session.run(None, feed)
         if rest:
             self._state = rest[0].astype(np.float32, copy=False)
-        prob = float(np.asarray(out).reshape(-1)[0])
-        return prob
+        return float(np.asarray(out).reshape(-1)[0])
 
     def is_speech(self, pcm16_chunk: bytes) -> bool:
         return self.speech_prob(pcm16_chunk) >= self.threshold

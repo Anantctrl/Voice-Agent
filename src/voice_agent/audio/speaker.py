@@ -24,6 +24,7 @@ FAR, NEAR, DOUBLE, QUIET = "FAR", "NEAR", "DOUBLE", "QUIET"
 # Single home for delay estimation is audio.aec.echo_detector; re-exported
 # here so existing imports keep working.
 from voice_agent.audio.aec.echo_detector import estimate_delay  # noqa: F401
+from voice_agent.audio.dsp import array_rms
 
 
 @dataclass
@@ -57,10 +58,7 @@ class SpeakerClassifier:
 
     @staticmethod
     def rms(x: np.ndarray) -> float:
-        x = np.asarray(x, dtype=np.float64)
-        if x.size == 0:
-            return 0.0
-        return float(np.sqrt(np.mean(x * x)) / 32768.0)
+        return array_rms(x)
 
     def classify(self, mic: np.ndarray, ref: np.ndarray, residual: np.ndarray) -> FrameDecision:
         mic_rms = self.rms(mic)
