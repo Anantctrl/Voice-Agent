@@ -40,10 +40,11 @@ def _decode_audio_payload(payload: str) -> bytes:
 
 
 class CartesiaStreamingTTS:
-    WS_URL = "wss://api.cartesia.ai/tts/websocket/v1"
+    WS_URL = "wss://api.cartesia.ai/tts/websocket"
+    WS_VERSION = "2025-04-16"
 
     def __init__(self, api_key: str, voice_id: str,
-                 model_id: str = "sonic-english", sample_rate: int = 16_000):
+                 model_id: str = "sonic-latest", sample_rate: int = 16_000):
         if not api_key:
             raise ValueError("CARTESIA_API_KEY is required for cartesia TTS.")
         self.api_key = api_key
@@ -54,7 +55,7 @@ class CartesiaStreamingTTS:
         self._ws_lock = asyncio.Lock()
 
     def _url(self) -> str:
-        return f"{self.WS_URL}?api_key={self.api_key}&cartesia_version=2024-06-10"
+        return f"{self.WS_URL}?api_key={self.api_key}&cartesia_version={self.WS_VERSION}"
 
     async def _get_ws(self):
         if self._ws is not None:
@@ -110,6 +111,11 @@ class CartesiaStreamingTTS:
                     msg_ctx = data.get("context_id")
                     if msg_ctx is not None and msg_ctx != ctx_id:
                         continue  # stale frame from an earlier cancelled context
+                    if data.get("type") == "error" or data.get("error"):
+                        raise RuntimeError(
+                            f"cartesia error ({data.get('status_code', '?')}): "
+                            f"{data.get('error') or data}"
+                        )
                     chunk_b64 = data.get("data") or data.get("audio") or ""
                     if chunk_b64:
                         raw = _decode_audio_payload(chunk_b64)

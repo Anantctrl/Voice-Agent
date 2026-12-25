@@ -98,7 +98,7 @@ class AgentConfig(BaseSettings):
     tts_provider: Literal["cartesia", "elevenlabs"] = "cartesia"
     cartesia_api_key: str = Field(default="", alias="CARTESIA_API_KEY")
     cartesia_voice_id: str = "a0e99841-438c-4a64-b679-ae501e7d6091"
-    cartesia_model: str = "sonic-english"
+    cartesia_model: str = "sonic-latest"
     elevenlabs_api_key: str = Field(default="", alias="ELEVENLABS_API_KEY")
     elevenlabs_voice_id: str = "pNInz6obpgDQGcFmaJgB"
     # Flash wins first-byte latency (measured ~700ms vs ~1300ms v4 REST);

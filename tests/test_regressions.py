@@ -347,3 +347,47 @@ def test_execute_turn_pipelines_llm_and_tts():
     asyncio.run(run())
     # Producer emits sentence 2 BEFORE TTS finishes sentence 1.
     assert events.index("llm:2") < events.index("tts:end:Hello there friend!")
+
+
+def test_cartesia_uses_current_endpoint_model_and_raises_on_error(monkeypatch):
+    tts = CartesiaStreamingTTS(api_key="k", voice_id="v")
+    assert tts._url().startswith("wss://api.cartesia.ai/tts/websocket?")
+    assert "/v1" not in tts._url()
+    assert tts.model_id == "sonic-latest"
+
+    class _ErrWS:
+        closed = False
+
+        def __init__(self):
+            self._msgs: asyncio.Queue[str] = asyncio.Queue()
+
+        async def send(self, payload: str):
+            ctx = json.loads(payload)["context_id"]
+            self._msgs.put_nowait(json.dumps({
+                "type": "error",
+                "context_id": ctx,
+                "status_code": 400,
+                "error": "Model sunsetted",
+                "done": True,
+            }))
+
+        async def close(self):
+            self.closed = True
+
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            return await self._msgs.get()
+
+    async def fake_connect(*args, **kwargs):
+        return _ErrWS()
+
+    monkeypatch.setattr(tts_cartesia.websockets, "connect", fake_connect)
+
+    async def run():
+        with pytest.raises(RuntimeError, match="Model sunsetted"):
+            async for _ in tts.synthesize_stream("hello"):
+                pass
+
+    asyncio.run(run())
