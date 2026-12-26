@@ -8,6 +8,7 @@ larger budgets only lengthen worst-case TTFT).
 """
 from __future__ import annotations
 
+import asyncio
 import contextlib
 from collections.abc import AsyncIterator
 
@@ -110,7 +111,7 @@ class GroqStreamingLLM:
                 try:
                     r = close()
                     if hasattr(r, "__await__"):
-                        await r
+                        await asyncio.wait_for(r, timeout=1.0)
                 except Exception:
                     pass
 

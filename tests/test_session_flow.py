@@ -369,11 +369,13 @@ def test_single_word_interrupt_fires_with_energy_confirmation():
         for _ in range(10):
             s._update_echo(0.006, 0.10)
         gen = s.generation_id
-        s._mic_live = 0.0                   # quiet mic: held + near-miss logged
+        s._mic_instant = 0.0                # quiet mic: held + near-miss logged
+        s._mic_live = 0.0
         await s.on_interim_text("stop")
         assert s.generation_id == gen
         assert any("almost" in m for m in logs)
-        s._mic_live = 0.03                  # hot mic: single word cuts
+        s._mic_instant = 0.03               # hot mic: single word cuts
+        s._mic_live = 0.03
         await s.on_interim_text("stop it")  # cumulative restatement + new word
         assert s.generation_id == gen + 1 and audio.cleared == 1
     asyncio.run(run())

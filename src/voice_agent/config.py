@@ -25,7 +25,7 @@ def _lenient_bool(v) -> bool:
 class AgentConfig(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
-    @field_validator("aec_enabled", mode="before")
+    @field_validator("aec_enabled", "agent_hook_enabled", "agent_auto_fallback", mode="before")
     @classmethod
     def _coerce_bool(cls, v):
         return _lenient_bool(v)
@@ -77,8 +77,8 @@ class AgentConfig(BaseSettings):
     aec_backend: Literal["webrtc", "noop"] = "webrtc"
     aec_delay_ms: float = 0.0
 
-    # ---- STT (Deepgram persistent WS) ----
-    deepgram_api_key: str = Field(alias="DEEPGRAM_API_KEY")
+    # ---- STT (Deepgram persistent WS; optional for --text / --no-audio) ----
+    deepgram_api_key: str = Field(default="", alias="DEEPGRAM_API_KEY")
     deepgram_model: str = "nova-3"
     deepgram_endpointing_ms: int = 100
 
@@ -92,6 +92,40 @@ class AgentConfig(BaseSettings):
         "You are a helpful, lightning-fast voice assistant. "
         "Keep your answers concise, direct, and conversational (1-2 sentences). "
         "Never use bullet points, markdown tables, or emojis."
+    )
+
+    # ---- Agent Bridge (Groq always stays active for selective voice summaries) ----
+    agent_backend: Literal["groq", "antigravity", "claude", "opencode"] = "groq"
+    agent_workdir: str = ""
+    agent_timeout_s: float = 120.0
+    agent_summary_max_chars: int = 6000
+    agent_model_antigravity: str = ""
+    agent_model_claude: str = ""
+    agent_model_opencode: str = ""
+    agent_buffer_capacity: int = 16
+    agent_buffer_trigger_count: int = 1
+    agent_buffer_max_wait_s: float = 2.0
+    agent_queue_capacity: int = 32
+    agent_queue_max_attempts: int = 4
+    agent_queue_visibility_timeout_s: float = 45.0
+    agent_chat_store_path: str = ""
+    agent_llm_router: bool = True
+    agent_hook_enabled: bool = True
+    agent_hook_port: int = 8765
+    agent_hook_endpoint_path: str = ""
+    agent_auto_fallback: bool = True
+    agent_antigravity_output_format: Literal["json", "stream-json"] = "json"
+    gemini_api_key: str = Field(default="", alias="GEMINI_API_KEY")
+    voice_summary_prompt: str = (
+        "You have a feature of a voice AI agent acting as the spoken interface for "
+        "a coding AI agent ({agent_name}). Do NOT read the whole response verbatim. "
+        "Give selective, crisp, conversational text (1-3 short sentences) meant to "
+        "be heard aloud: summarize ONLY what is actually in the provided response, "
+        "the key outcome or error, and any question or decision the user needs to "
+        "answer. Never invent results or claim success if the text says full reply "
+        "text is only available in the UI or that it timed out. Skip code blocks, "
+        "diffs, stack traces, JSON payloads, and long file lists. Never use bullet "
+        "points, markdown, tables, or emojis."
     )
 
     # ---- TTS ----

@@ -592,3 +592,103 @@ def test_text_confirmed_barge_in_final_utterance_is_not_dropped_as_echo():
         assert not s._barge_novel_words
 
     asyncio.run(run())
+
+
+def test_single_word_barge_in_ignores_stale_mic_live():
+    class _Audio:
+        def __init__(self):
+            self.playing = True
+            self.cleared = 0
+
+        def is_playing(self):
+            return self.playing
+
+        def clear_playback(self):
+            self.cleared += 1
+            self.playing = False
+
+    async def run():
+        audio = _Audio()
+        s = VoiceSessionCoordinator(audio, None, None, None, None)  # type: ignore[arg-type]
+        s.state.current_spoken = "On it, sending that to antigravity."
+        s._echo_baseline = 0.0406
+        s._mic_live = 0.135       # stale frozen peak from earlier turn
+        s._mic_instant = 0.0002   # room is silent right now
+        gen = s.generation_id
+        await s.on_interim_text("Happening.")
+        assert s.generation_id == gen
+        assert audio.cleared == 0
+
+    asyncio.run(run())
+
+
+def test_stopword_echo_tail_does_not_bypass_question_shortcut():
+    class _Audio:
+        def is_playing(self):
+            return False
+
+        def seconds_since_playback(self):
+            return 0.8
+
+        def clear_playback(self):
+            pass
+
+    class _LLM:
+        def __init__(self):
+            self.prompts: list[str] = []
+
+        async def stream_response(self, prompt: str):
+            self.prompts.append(prompt)
+            yield "ok"
+
+    async def run():
+        llm = _LLM()
+        s = VoiceSessionCoordinator(_Audio(), None, None, llm, None)  # type: ignore[arg-type]
+        s.state.last_assistant_text = "Could you let me know what you'd like me to handle for you?"
+        s._recent_assistant.append(s.state.last_assistant_text)
+        # Pure stopword echo tail ("For you.") MUST be dropped as echo.
+        await s.on_turn_complete("For you.", confidence=0.98)
+        assert llm.prompts == []
+        # Genuine content answer ("Friday") MUST still be accepted.
+        s.state.last_assistant_text = "Should I book it for Friday?"
+        s._recent_assistant.append(s.state.last_assistant_text)
+        await s.on_turn_complete("Friday", confidence=0.99)
+        for t in list(s.active_tasks):
+            await t
+        assert llm.prompts == ["Friday"]
+
+    asyncio.run(run())
+
+
+def test_stale_recent_assistant_text_does_not_de_echo_idle_commands():
+    class _Audio:
+        def is_playing(self):
+            return False
+
+        def seconds_since_playback(self):
+            return 2.5
+
+        def clear_playback(self):
+            pass
+
+    class _LLM:
+        def __init__(self):
+            self.prompts: list[str] = []
+
+        async def stream_response(self, prompt: str):
+            self.prompts.append(prompt)
+            yield "ok"
+
+    async def run():
+        llm = _LLM()
+        s = VoiceSessionCoordinator(_Audio(), None, None, llm, None)  # type: ignore[arg-type]
+        # Older turn read a chat title aloud; latest turn was a short confirmation.
+        s._recent_assistant.append("Your saved chats are 2: Now text, hi to the current.")
+        s.state.last_assistant_text = "Resumed 'Voice Agent Code Review' on antigravity."
+        s._recent_assistant.append(s.state.last_assistant_text)
+        await s.on_turn_complete("Now text hi to that.", confidence=0.95)
+        for t in list(s.active_tasks):
+            await t
+        assert llm.prompts == ["Now text hi to that."]
+
+    asyncio.run(run())
