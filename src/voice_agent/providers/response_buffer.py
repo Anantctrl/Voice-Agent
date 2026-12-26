@@ -115,17 +115,20 @@ class ResponseRingBuffer:
         self._ring.append(evt)
         return evt
 
-    def pending_events(self) -> list[AgentResponseEvent]:
-        return [e for e in self._ring if not e.summarized]
+    def pending_events(self, *, exclude_ids: set[int] | None = None) -> list[AgentResponseEvent]:
+        if not exclude_ids:
+            return [e for e in self._ring if not e.summarized]
+        return [e for e in self._ring if not e.summarized and e.event_id not in exclude_ids]
 
     def check_trigger(
         self,
         *,
         now: float | None = None,
         force: bool = False,
+        exclude_ids: set[int] | None = None,
     ) -> BufferTrigger:
         """Check whether buffered events should trigger Groq summarization."""
-        pending = self.pending_events()
+        pending = self.pending_events(exclude_ids=exclude_ids)
         if not pending:
             return BufferTrigger(False, "none", ())
 

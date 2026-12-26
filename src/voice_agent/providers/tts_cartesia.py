@@ -89,52 +89,61 @@ class CartesiaStreamingTTS:
         text = (text or "").strip()
         if not text:
             return
-        ctx_id = uuid.uuid4().hex
-        completed = False
-        async with self._ws_lock:
-            ws = await self._get_ws()
-            try:
-                await ws.send(json.dumps({
-                    "context_id": ctx_id,
-                    "model_id": self.model_id,
-                    "transcript": text,
-                    "voice": {"mode": "id", "id": self.voice_id},
-                    "output_format": {"container": "raw", "encoding": "pcm_s16le",
-                                      "sample_rate": self.sample_rate},
-                    "language": "en",
-                }))
-                async for message in ws:
-                    try:
-                        data = json.loads(message)
-                    except Exception:
-                        continue
-                    msg_ctx = data.get("context_id")
-                    if msg_ctx is not None and msg_ctx != ctx_id:
-                        continue  # stale frame from an earlier cancelled context
-                    if data.get("type") == "error" or data.get("error"):
-                        raise RuntimeError(
-                            f"cartesia error ({data.get('status_code', '?')}): "
-                            f"{data.get('error') or data}"
-                        )
-                    chunk_b64 = data.get("data") or data.get("audio") or ""
-                    if chunk_b64:
-                        raw = _decode_audio_payload(chunk_b64)
-                        if raw:
-                            yield raw
-                    if data.get("done", False) or data.get("status") == "done":
-                        completed = True
-                        break
-            except asyncio.CancelledError:
-                with contextlib.suppress(Exception):
-                    await ws.send(json.dumps({"context_id": ctx_id, "cancel": True}))
-                await self._drop_ws()
-                raise
-            except Exception:
-                await self._drop_ws()
-                raise
-            finally:
-                if not completed:
+        max_attempts = 2
+        for attempt in range(max_attempts):
+            ctx_id = uuid.uuid4().hex
+            completed = False
+            yielded_any = False
+            async with self._ws_lock:
+                ws = await self._get_ws()
+                try:
+                    await ws.send(json.dumps({
+                        "context_id": ctx_id,
+                        "model_id": self.model_id,
+                        "transcript": text,
+                        "voice": {"mode": "id", "id": self.voice_id},
+                        "output_format": {"container": "raw", "encoding": "pcm_s16le",
+                                          "sample_rate": self.sample_rate},
+                        "language": "en",
+                    }))
+                    async for message in ws:
+                        try:
+                            data = json.loads(message)
+                        except Exception:
+                            continue
+                        msg_ctx = data.get("context_id")
+                        if msg_ctx is not None and msg_ctx != ctx_id:
+                            continue  # stale frame from an earlier cancelled context
+                        if data.get("type") == "error" or data.get("error"):
+                            raise RuntimeError(
+                                f"cartesia error ({data.get('status_code', '?')}): "
+                                f"{data.get('error') or data}"
+                            )
+                        chunk_b64 = data.get("data") or data.get("audio") or ""
+                        if chunk_b64:
+                            raw = _decode_audio_payload(chunk_b64)
+                            if raw:
+                                yielded_any = True
+                                yield raw
+                        if data.get("done", False) or data.get("status") == "done":
+                            completed = True
+                            break
+                    return
+                except asyncio.CancelledError:
+                    with contextlib.suppress(Exception):
+                        await ws.send(json.dumps({"context_id": ctx_id, "cancel": True}))
                     await self._drop_ws()
+                    raise
+                except (websockets.ConnectionClosed, OSError):
+                    await self._drop_ws()
+                    if yielded_any or attempt + 1 >= max_attempts:
+                        raise
+                except Exception:
+                    await self._drop_ws()
+                    raise
+                finally:
+                    if not completed:
+                        await self._drop_ws()
 
 
 class ElevenLabsStreamingTTS:

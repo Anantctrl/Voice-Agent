@@ -18,7 +18,6 @@ import asyncio
 import contextlib
 import logging
 import time
-from collections.abc import AsyncIterator
 
 from voice_agent.audio.device import AudioDeviceManager
 from voice_agent.audio.dsp import pcm16_rms
@@ -176,6 +175,9 @@ async def run_live(cfg: AgentConfig, debug: bool = False,
     def show_buffer_event(msg: str) -> None:
         print(f"{DIM}[buffer] {msg}{RESET}")
 
+    def show_queue_event(msg: str) -> None:
+        print(f"{DIM}[queue] {msg}{RESET}")
+
     def show_chats_list(chats: list[SavedChat]) -> None:
         print(f"\n{CYAN}[saved chats]{RESET}")
         for idx, c in enumerate(chats, start=1):
@@ -192,13 +194,6 @@ async def run_live(cfg: AgentConfig, debug: bool = False,
     store_path = cfg.agent_chat_store_path or default_chat_store_path()
     chat_store = VoiceChatStore(path=store_path)
 
-    hook_tasks: set[asyncio.Task[bool]] = set()
-
-    def _schedule_proactive(stream: AsyncIterator[str]) -> None:
-        task = asyncio.create_task(session.speak_proactive(stream))
-        hook_tasks.add(task)
-        task.add_done_callback(hook_tasks.discard)
-
     llm = AgentBridgeLLM(
         groq_llm,
         backend=active_backend,
@@ -210,17 +205,21 @@ async def run_live(cfg: AgentConfig, debug: bool = False,
         buffer_capacity=buffer_size if buffer_size is not None else cfg.agent_buffer_capacity,
         buffer_trigger_count=buffer_trigger if buffer_trigger is not None else cfg.agent_buffer_trigger_count,
         buffer_max_wait_s=cfg.agent_buffer_max_wait_s,
+        queue_capacity=cfg.agent_queue_capacity,
+        queue_max_attempts=cfg.agent_queue_max_attempts,
+        queue_visibility_timeout_s=cfg.agent_queue_visibility_timeout_s,
+        use_message_queue=True,
         chat_store=chat_store,
         enable_llm_router=cfg.agent_llm_router,
         auto_fallback_to_groq=cfg.agent_auto_fallback,
-        gemini_api_key=cfg.gemini_api_key,
+        antigravity_output_format=cfg.agent_antigravity_output_format,
         on_raw_response=show_raw_response,
         on_backend_change=show_backend_change,
         on_model_change=show_model_change,
         on_dispatch_decision=show_dispatch_decision,
         on_buffer_event=show_buffer_event,
+        on_queue_event=show_queue_event,
         on_chats_list=show_chats_list,
-        on_unsolicited_summary=_schedule_proactive,
     )
     tts = create_tts_provider(cfg)
 
@@ -279,7 +278,7 @@ async def run_live(cfg: AgentConfig, debug: bool = False,
     print(f"{DIM} Voice cmds: 'switch to opencode/claude/antigravity/groq', "
           "'switch model to ...', 'cancel the request', 'delete the chat', "
           "'delete all chats', 'list chats', 'select number N', 'listen to all chats', "
-          f"'connection status', 'check buffer'.{RESET}")
+          f"'connection status', 'check buffer', 'queue status'.{RESET}")
     hook_receiver: AntigravityHookReceiver | None = None
     if cfg.agent_hook_enabled:
         def _on_hook(evt: HookResponseEvent) -> None:
@@ -292,24 +291,56 @@ async def run_live(cfg: AgentConfig, debug: bool = False,
         )
 
     stop_event = asyncio.Event()
+
+    async def _run_queue_worker() -> None:
+        while not stop_event.is_set():
+            msg = await llm.message_queue.dequeue(wait_timeout_s=0.5)
+            if msg is None:
+                continue
+            try:
+                await session.speak_proactive(
+                    llm.stream_queued_message(msg),
+                    wait_idle_s=30.0,
+                )
+            except asyncio.CancelledError:
+                llm.nack_message(msg.msg_id, reason="shutdown", requeue=True, delay_s=0.0)
+                raise
+            except Exception as e:
+                llm.nack_message(
+                    msg.msg_id,
+                    reason=f"{type(e).__name__}: {str(e)[:80]}",
+                    requeue=True,
+                )
+                continue
+            outcome = session.last_proactive_result
+            if outcome in ("acked", "barge_in"):
+                llm.ack_message(msg.msg_id)
+            elif outcome == "stopped":
+                llm.nack_message(msg.msg_id, reason="stopped", requeue=True, delay_s=0.0)
+                break
+            else:
+                llm.nack_message(msg.msg_id, reason=outcome, requeue=True)
+
+    queue_task: asyncio.Task[None] | None = None
     try:
         if hook_receiver is not None:
             hook_url = await hook_receiver.start()
             llm.hook_listening_url = hook_url
             print(f"{DIM} [hook] listening at {hook_url} (Antigravity Stop hook ready){RESET}")
         await session.start()
+        queue_task = asyncio.create_task(_run_queue_worker(), name="message-queue-worker")
         await stop_event.wait()
     except asyncio.CancelledError:
         # Python 3.11+: first Ctrl+C cancels the main task (KeyboardInterrupt
         # is only raised on a second one), so shut down here.
         print("\nShutting down...")
     finally:
+        stop_event.set()
         llm.hook_listening_url = ""
-        for t in list(hook_tasks):
-            t.cancel()
-        if hook_tasks:
-            with contextlib.suppress(Exception):
-                await asyncio.gather(*hook_tasks, return_exceptions=True)
+        if queue_task is not None:
+            queue_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await queue_task
         if hook_receiver is not None:
             with contextlib.suppress(Exception):
                 await asyncio.wait_for(hook_receiver.stop(), 2.0)
@@ -350,7 +381,6 @@ async def run_text(
 
     store_path = cfg.agent_chat_store_path or default_chat_store_path()
     chat_store = VoiceChatStore(path=store_path)
-    hook_tasks: set[asyncio.Task[None]] = set()
 
     def _show_raw(name: str, text: str) -> None:
         print(f"\n{CYAN}[{name} full response]{RESET}\n{text}\n")
@@ -359,19 +389,6 @@ async def run_text(
         print(f"\n{CYAN}[saved chats]{RESET}")
         for idx, c in enumerate(chats, start=1):
             print(f"  {idx}. {c.chat_id} [{c.backend}/{c.model or 'default'}] {c.title}")
-
-    async def _print_stream(stream: AsyncIterator[str]) -> None:
-        parts: list[str] = []
-        async for tok in stream:
-            parts.append(tok)
-        text = "".join(parts).strip()
-        if text:
-            print(f"\n{GREEN}assistant:{RESET} {text}")
-
-    def _on_unsolicited(stream: AsyncIterator[str]) -> None:
-        t = asyncio.create_task(_print_stream(stream))
-        hook_tasks.add(t)
-        t.add_done_callback(hook_tasks.discard)
 
     llm = AgentBridgeLLM(
         groq_llm,
@@ -384,17 +401,46 @@ async def run_text(
         buffer_capacity=buffer_size if buffer_size is not None else cfg.agent_buffer_capacity,
         buffer_trigger_count=buffer_trigger if buffer_trigger is not None else cfg.agent_buffer_trigger_count,
         buffer_max_wait_s=cfg.agent_buffer_max_wait_s,
+        queue_capacity=cfg.agent_queue_capacity,
+        queue_max_attempts=cfg.agent_queue_max_attempts,
+        queue_visibility_timeout_s=cfg.agent_queue_visibility_timeout_s,
+        use_message_queue=True,
         chat_store=chat_store,
         enable_llm_router=cfg.agent_llm_router,
         auto_fallback_to_groq=cfg.agent_auto_fallback,
-        gemini_api_key=cfg.gemini_api_key,
+        antigravity_output_format=cfg.agent_antigravity_output_format,
         on_raw_response=_show_raw,
         on_backend_change=lambda name: print(f"{YELLOW}[bridge] active backend -> {name}{RESET}"),
         on_model_change=lambda name, m: print(f"{YELLOW}[bridge] {name} model -> {m}{RESET}"),
         on_buffer_event=lambda msg: print(f"{DIM}[buffer] {msg}{RESET}"),
+        on_queue_event=lambda msg: print(f"{DIM}[queue] {msg}{RESET}"),
         on_chats_list=_show_chats,
-        on_unsolicited_summary=_on_unsolicited,
     )
+    text_stop = asyncio.Event()
+
+    async def _run_text_queue_worker() -> None:
+        while not text_stop.is_set():
+            msg = await llm.message_queue.dequeue(wait_timeout_s=0.25)
+            if msg is None:
+                continue
+            try:
+                parts: list[str] = []
+                async for tok in llm.stream_queued_message(msg):
+                    parts.append(tok)
+                text = "".join(parts).strip()
+                if text:
+                    print(f"\n{GREEN}assistant:{RESET} {text}")
+                llm.ack_message(msg.msg_id)
+            except asyncio.CancelledError:
+                llm.nack_message(msg.msg_id, reason="shutdown", requeue=True, delay_s=0.0)
+                raise
+            except Exception as e:
+                llm.nack_message(
+                    msg.msg_id,
+                    reason=f"{type(e).__name__}: {str(e)[:80]}",
+                    requeue=True,
+                )
+
     hook_receiver: AntigravityHookReceiver | None = None
     if cfg.agent_hook_enabled:
         def _on_hook(evt: HookResponseEvent) -> None:
@@ -406,6 +452,7 @@ async def run_text(
             endpoint_path=cfg.agent_hook_endpoint_path or None,
         )
     print(f"{CYAN}Text mode ready (no mic required; Groq answers automatically if Antigravity is off). Type 'quit' to exit.{RESET}")
+    queue_task = asyncio.create_task(_run_text_queue_worker(), name="text-message-queue-worker")
     try:
         if hook_receiver is not None:
             hook_url = await hook_receiver.start()
@@ -429,12 +476,11 @@ async def run_text(
                 print(f"{GREEN}assistant:{RESET} {spoken}")
                 llm.commit_assistant(spoken)
     finally:
+        text_stop.set()
         llm.hook_listening_url = ""
-        for t in list(hook_tasks):
-            t.cancel()
-        if hook_tasks:
-            with contextlib.suppress(Exception):
-                await asyncio.gather(*hook_tasks, return_exceptions=True)
+        queue_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError, Exception):
+            await queue_task
         if hook_receiver is not None:
             with contextlib.suppress(Exception):
                 await asyncio.wait_for(hook_receiver.stop(), 2.0)

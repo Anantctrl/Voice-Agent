@@ -105,12 +105,16 @@ class AgentConfig(BaseSettings):
     agent_buffer_capacity: int = 16
     agent_buffer_trigger_count: int = 1
     agent_buffer_max_wait_s: float = 2.0
+    agent_queue_capacity: int = 32
+    agent_queue_max_attempts: int = 4
+    agent_queue_visibility_timeout_s: float = 45.0
     agent_chat_store_path: str = ""
     agent_llm_router: bool = True
     agent_hook_enabled: bool = True
     agent_hook_port: int = 8765
     agent_hook_endpoint_path: str = ""
     agent_auto_fallback: bool = True
+    agent_antigravity_output_format: Literal["json", "stream-json"] = "json"
     gemini_api_key: str = Field(default="", alias="GEMINI_API_KEY")
     voice_summary_prompt: str = (
         "You have a feature of a voice AI agent acting as the spoken interface for "

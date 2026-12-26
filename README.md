@@ -4,7 +4,7 @@ Full-duplex voice AI engine: persistent Deepgram WebSocket STT + Silero VAD (ONN
 
 Groq always stays active for direct conversation, intent routing, selective spoken summaries of coding-agent replies, and automatic fallback whenever a coding agent is offline or turned off.
 
-Package layout: `src/voice_agent/` (`audio/`, `vad/`, `providers/`, `pipeline/`, `observability/`), plus zero-dependency `scripts/antigravity_stop_hook.py`.
+Package layout: `src/voice_agent/` (`audio/`, `vad/`, `providers/`, `pipeline/`, `observability/`), with per-agent adapters in `src/voice_agent/providers/agents/` (`base.py`, `antigravity.py`, `opencode.py`, `claude.py`, `router.py`, `regex_rules.py`), plus zero-dependency `scripts/antigravity_stop_hook.py`.
 
 ## Prerequisites
 
@@ -67,16 +67,21 @@ Coding Agent -> ResponseRingBuffer -> Groq (selective spoken summary) -> TTS / -
 
 If the selected agent is turned off or unreachable (`AGENT_AUTO_FALLBACK=1`, default), Voice-Agent automatically falls back to Groq so you can keep talking or texting without interruption.
 
-### Antigravity transport priority
-1. **`agy` CLI** — Install and run `agy` once to sign in with your Google account (no `GEMINI_API_KEY` needed).
-2. **`google-antigravity` Python SDK** — Optional; activated if you install `google-antigravity` and set `GEMINI_API_KEY` in `.env`.
-3. **`ConversationService` HTTP API** — Automatic when launched inside an Antigravity shell (`ANTIGRAVITY_LS_ADDRESS` + `ANTIGRAVITY_CSRF_TOKEN`).
-4. **Official `Stop` hook bridge (zero extra API key)** — Captures full finished replies from the Antigravity desktop app and POSTs them to Voice-Agent's localhost receiver (`127.0.0.1:8765`, token-authenticated):
+### Antigravity adapter (`agy -p`) + `Stop` hook
+- Runs **`agy -p <prompt> --output-format json`** (or `stream-json` via `AGENT_ANTIGRAVITY_OUTPUT_FORMAT=stream-json`).
+- Reuses **`--conversation <id>`** on every follow-up turn until you say `"new chat"`, `"delete chat"`, or `"delete all chats"`. If a saved ID is stale or belongs to the desktop app store (`conversation ... not found`), it automatically clears the ID and retries once fresh.
+- Install `agy` and sign in once with your Google account — no `GEMINI_API_KEY` needed. If `agy` is not installed, `AGENT_AUTO_FALLBACK=1` routes seamlessly to Groq.
+- Pair with the optional passive **`Stop` hook** to also hear finished desktop-app replies (`agy`'s own turns are deduplicated so they never double-speak):
 
 ```bash
 voice-agent --install-hook     # safely merges into ~/.gemini/config/hooks.json
 voice-agent --uninstall-hook   # removes only the voice-agent-bridge entry
 ```
+
+### Routing (Hybrid 3-tier)
+1. **Regex fast paths** (`agents/regex_rules.py`) handle exact switch/control commands and trivial acks in 0 ms with zero LLM tokens.
+2. **Groq structured output** (`agents/router.py`, strict `json_schema`) routes paraphrased intents, STT typos, and single-call inline chat replies.
+3. **Scored gate fallback** (`score_dispatch()`) keeps routing reliable whenever the structured router is disabled, times out, or errors.
 
 ### OpenCode & Claude Code
 - **OpenCode:** Works automatically when `opencode` is installed and authenticated (`--agent opencode`).

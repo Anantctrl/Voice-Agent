@@ -6,18 +6,27 @@ import contextlib
 import json
 
 from voice_agent.providers.agent_bridge import (
+    AgentAdapter,
     AgentBridgeLLM,
     AgentUnavailableError,
+    AntigravityAdapter,
+    ClaudeAdapter,
+    GroqRouter,
+    OpenCodeAdapter,
     classify_agent_intent,
     detect_agent_switch,
     detect_bridge_command,
     detect_model_switch,
+    parse_agy_json,
     parse_claude_json,
     parse_opencode_jsonl,
-    parse_router_json,
     resolve_model_name,
     score_dispatch,
     truncate_for_voice_summary,
+)
+from voice_agent.providers.agents.router import (
+    ROUTE_JSON_SCHEMA,
+    parse_route_decision,
 )
 from voice_agent.providers.chat_store import SavedChat, VoiceChatStore
 from voice_agent.providers.llm_groq import GroqStreamingLLM
@@ -576,15 +585,54 @@ def test_bridge_model_switch_cancel_buffer_and_chat_lifecycle(tmp_path):
     asyncio.run(run())
 
 
-def test_parse_router_json_and_keyword_free_nlu_routing():
-    assert parse_router_json('```json\n{"action":"switch_model","backend":"end gravity","model":"pro","query":""}\n```') == {
-        "action": "switch_model",
-        "backend": "antigravity",
-        "model": "pro",
-        "query": "",
-    }
-    assert parse_router_json("not json") is None
-    assert parse_router_json('{"action":"made_up"}') is None
+def test_parse_route_decision_and_groq_structured_router():
+    parsed = parse_route_decision(
+        json.dumps({
+            "action": "switch_model",
+            "backend": "antigravity",
+            "model": "pro",
+            "query": None,
+            "reply": None,
+            "confidence": 0.96,
+            "reason": "user asked for pro",
+        })
+    )
+    assert parsed is not None
+    assert parsed.action == "switch_model"
+    assert parsed.backend == "antigravity"
+    assert parsed.model == "pro"
+    assert parse_route_decision("not json") is None
+    assert parse_route_decision('{"action":"made_up"}') is None
+
+    # Verify GroqRouter passes strict json_schema structured output.
+    captured_calls: list[dict] = []
+    scripted: list[str] = [
+        json.dumps({"action": "switch_model", "backend": "antigravity", "model": "pro", "query": None, "reply": None, "confidence": 0.95, "reason": "stronger"}),
+        json.dumps({"action": "switch_model", "backend": "antigravity", "model": "integrity", "query": None, "reply": None, "confidence": 0.7, "reason": "stt"}),
+        json.dumps({"action": "chat", "backend": None, "model": None, "query": None, "reply": "Antigravity tiers are flash lite, flash, and pro.", "confidence": 0.9, "reason": "meta"}),
+        json.dumps({"action": "switch_backend", "backend": "claude", "model": None, "query": None, "reply": None, "confidence": 0.95, "reason": "anthropic"}),
+        json.dumps({"action": "delete_all_chats", "backend": None, "model": None, "query": None, "reply": None, "confidence": 0.95, "reason": "wipe"}),
+    ]
+
+    class _FakeCompletions:
+        async def create(self, **kwargs):
+            captured_calls.append(kwargs)
+            content = scripted.pop(0)
+
+            class _Msg:
+                pass
+
+            class _Choice:
+                message = _Msg()
+
+            class _Resp:
+                choices = [_Choice()]
+
+            _Choice.message.content = content  # type: ignore[attr-defined]
+            return _Resp()
+
+    class _FakeClient:
+        chat = type("_Chat", (), {"completions": _FakeCompletions()})()
 
     groq = GroqStreamingLLM(api_key="test-key", system_prompt="sys")
 
@@ -592,49 +640,47 @@ def test_parse_router_json_and_keyword_free_nlu_routing():
         def __init__(self, name: str):
             self.name = name
             self.model = ""
+            self.conversation_id = ""
 
         async def ask(self, prompt: str) -> str:
             return "ok"
 
-    runners = {"antigravity": _FakeAgent("antigravity"), "claude": _FakeAgent("claude")}
+        def reset_session(self) -> None:
+            self.conversation_id = ""
+
+        def connection_status(self) -> dict:
+            return {"active_path": "fake"}
+
+    adapters = {"antigravity": _FakeAgent("antigravity"), "claude": _FakeAgent("claude")}
     bridge = AgentBridgeLLM(
         groq,
         backend="antigravity",
         enable_llm_router=True,
-        runners=runners,
+        router=GroqRouter(client=_FakeClient(), model="openai/gpt-oss-20b"),
+        adapters=adapters,  # type: ignore[arg-type]
     )
-    scripted: list[str] = [
-        '{"action":"switch_model","backend":"antigravity","model":"pro","query":""}',
-        '{"action":"switch_model","backend":"antigravity","model":"integrity","query":""}',
-        '{"action":"chat","backend":"","model":"","query":"","reply":"Antigravity API tiers are flash lite, flash, and pro."}',
-        '{"action":"switch_backend","backend":"claude","model":"","query":""}',
-        '{"action":"delete_all_chats","backend":"","model":"","query":""}',
-    ]
     groq_direct_calls: list[str] = []
-
-    async def fake_router(prompt: str):
-        yield scripted.pop(0)
 
     async def fake_groq_direct(prompt: str):
         groq_direct_calls.append(prompt)
         yield "fallback"
 
-    bridge.summarizer.stream_response = fake_router  # type: ignore[method-assign]
     bridge.groq.stream_response = fake_groq_direct  # type: ignore[method-assign]
 
     async def run():
-        # No magic words ("switch", "model", "delete", "chat", "claude") in any of these!
         r1 = "".join([t async for t in bridge.stream_response("go with the stronger brain")])
         assert "pro" in r1.lower()
-        assert runners["antigravity"].model == "pro"
+        assert adapters["antigravity"].model == "pro"
+        assert captured_calls[0]["response_format"]["type"] == "json_schema"
+        assert captured_calls[0]["response_format"]["json_schema"] == ROUTE_JSON_SCHEMA
+        assert captured_calls[0]["response_format"]["json_schema"]["strict"] is True
 
         # Suspicious STT word ("integrity" without saying "model") MUST NOT overwrite model.
         r_sus = "".join([t async for t in bridge.stream_response("switch to integrity")])
         assert "integrity" in r_sus.lower() and "actually want" in r_sus.lower()
-        assert runners["antigravity"].model == "pro"
+        assert adapters["antigravity"].model == "pro"
 
-        # Inline reply answers in ONE Groq call (no second call to groq.stream_response)
-        # and keeps clean user text in `_pending_user`.
+        # Inline reply answers in ONE Groq call and keeps clean user text in `_pending_user`.
         r_inline = "".join([t async for t in bridge.stream_response("can you see the gemini hydrogen model")])
         assert "flash lite, flash, and pro" in r_inline.lower()
         assert groq_direct_calls == []
@@ -651,22 +697,29 @@ def test_parse_router_json_and_keyword_free_nlu_routing():
     asyncio.run(run())
 
 
-def test_router_timeout_skips_greetings_for_title_and_lists_antigravity_chats(tmp_path):
+def test_router_timeout_skips_greetings_and_falls_back_to_score_dispatch(tmp_path):
     groq = GroqStreamingLLM(api_key="test-key", system_prompt="sys")
-    buf_events: list[str] = []
+
+    class _HungCompletions:
+        async def create(self, **kwargs):
+            await asyncio.sleep(5.0)
+
+    class _HungClient:
+        chat = type("_Chat", (), {"completions": _HungCompletions()})()
 
     class _FakeAG:
+        name = "antigravity"
         model = ""
-        last_conversation_id = ""
+        conversation_id = ""
 
         async def ask(self, prompt: str) -> str:
             return "ok"
 
-        async def list_conversations(self, limit: int = 10):
-            return [
-                {"id": "11111111-aaaa", "title": "VoiceAgent refactor", "run_state": "RUN_STATE_IDLE"},
-                {"id": "22222222-bbbb", "title": "Auth bugfix", "run_state": "RUN_STATE_RUNNING"},
-            ]
+        def reset_session(self) -> None:
+            self.conversation_id = ""
+
+        def connection_status(self) -> dict:
+            return {"active_path": "agy_cli"}
 
     store = VoiceChatStore(path=tmp_path / "chats.json")
     bridge = AgentBridgeLLM(
@@ -674,18 +727,13 @@ def test_router_timeout_skips_greetings_for_title_and_lists_antigravity_chats(tm
         backend="antigravity",
         enable_llm_router=True,
         chat_store=store,
-        runners={"antigravity": _FakeAG()},
-        on_buffer_event=buf_events.append,
+        router=GroqRouter(client=_HungClient(), model="openai/gpt-oss-20b", timeout_s=0.5),
+        adapters={"antigravity": _FakeAG()},  # type: ignore[arg-type]
     )
-
-    async def hung_router(prompt: str):
-        await asyncio.sleep(5.0)
-        yield "{}"
 
     async def fake_groq(prompt: str):
         yield "Hi!"
 
-    bridge.summarizer.stream_response = hung_router  # type: ignore[method-assign]
     bridge.groq.stream_response = fake_groq  # type: ignore[method-assign]
 
     async def run():
@@ -693,79 +741,142 @@ def test_router_timeout_skips_greetings_for_title_and_lists_antigravity_chats(tm
         _ = [t async for t in bridge.stream_response("Hello.")]
         assert bridge.current_chat_title == ""
 
-        # Live Antigravity conversation listing via ListConversations.
-        listed = "".join([t async for t in bridge.stream_response("list chats")])
-        assert "voiceagent refactor" in listed.lower()
-        assert "auth bugfix" in listed.lower()
-
-        # Real non-greeting turn sets title cleanly even if router times out.
+        # Real non-greeting turn sets title cleanly and falls back to score_dispatch() on timeout.
         reply = "".join([t async for t in bridge.stream_response("Tell me a joke about python")])
         assert reply == "Hi!"
         assert bridge.current_chat_title == "Tell me a joke about python"
-        assert any("router timeout" in e for e in buf_events)
 
         # Ground-truth flush_buffer after a timeout never hallucinates "response is ready".
         bridge.response_buffer.push("antigravity", "get configs", "still working", status="timeout")
         bridge.response_buffer.mark_summarized(bridge.response_buffer.pending_events())
         flushed = "".join([t async for t in bridge.stream_response("check buffer")])
-        assert "timed out" in flushed.lower()
-        assert "antigravity ui" in flushed.lower()
+        assert "timeout" in flushed.lower()
+        assert "already summarized" in flushed.lower()
         assert "response is complete" not in flushed.lower()
         await bridge.aclose()
 
     asyncio.run(run())
 
 
-def test_antigravity_runner_wires_api_key_model_and_conversation_id(monkeypatch):
-    from voice_agent.providers import agent_bridge
+def test_antigravity_adapter_uses_agy_json_stream_json_and_recovers_stale_id(monkeypatch):
+    # Single-shot JSON + stream-json parsing.
+    single = parse_agy_json(json.dumps({
+        "conversation_id": "conv-abc",
+        "status": "SUCCESS",
+        "response": "Fixed auth bug.",
+    }))
+    assert single.conversation_id == "conv-abc"
+    assert single.text == "Fixed auth bug."
+    assert single.status == "done"
 
-    captured: dict = {}
+    ndjson = "\n".join([
+        json.dumps({"type": "init", "conversation_id": "conv-stream-9"}),
+        json.dumps({"type": "step_update", "text": "checking..."}),
+        json.dumps({"type": "result", "status": "SUCCESS", "response": "Final streamed answer."}),
+    ])
+    streamed = parse_agy_json(ndjson)
+    assert streamed.conversation_id == "conv-stream-9"
+    assert streamed.text == "Final streamed answer."
 
-    class _FakeLocalAgentConfig:
-        def __init__(self, **kwargs):
-            captured.update(kwargs)
+    seen_cmds: list[list[str]] = []
 
-    class _FakeAgent:
-        def __init__(self, cfg):
-            self.cfg = cfg
-            self.conversation_id = "sdk-conv-42"
+    async def fake_run_cli(cmd: list[str], *, cwd: str | None = None, timeout_s: float = 120.0):
+        seen_cmds.append(list(cmd))
+        n = len(seen_cmds)
+        if "--conversation" in cmd and "stale-desktop-uuid" in cmd:
+            return 1, json.dumps({
+                "status": "ERROR",
+                "error": 'conversation "stale-desktop-uuid" not found',
+            }), ""
+        if n == 6:
+            return 1, json.dumps({"status": "ERROR", "error": "boom"}), ""
+        return 0, json.dumps({
+            "conversation_id": "agy-conv-2" if n == 5 else "agy-conv-1",
+            "status": "SUCCESS",
+            "response": f"reply #{n}",
+        }), ""
 
-        async def __aenter__(self):
-            return self
+    monkeypatch.setattr("voice_agent.providers.agents.antigravity.resolve_agy_executable", lambda: "C:/agy.exe")
+    monkeypatch.setattr("voice_agent.providers.agents.antigravity.run_cli", fake_run_cli)
 
-        async def __aexit__(self, *args):
-            return False
-
-        async def chat(self, prompt: str):
-            async def _gen():
-                yield "Antigravity "
-                yield "real reply!"
-
-            return _gen()
-
-    import sys
-    import types
-
-    fake_mod = types.ModuleType("google.antigravity")
-    fake_mod.Agent = _FakeAgent  # type: ignore[attr-defined]
-    fake_mod.CapabilitiesConfig = dict  # type: ignore[attr-defined]
-    fake_mod.LocalAgentConfig = _FakeLocalAgentConfig  # type: ignore[attr-defined]
-    monkeypatch.setitem(sys.modules, "google.antigravity", fake_mod)
-    monkeypatch.setattr(agent_bridge, "_resolve_executable", lambda *a: None)
-
-    runner = agent_bridge.AntigravityRunner(
-        cwd="D:/proj",
-        model="pro",
-        api_key="gem-test-key",
-    )
+    adapter = AntigravityAdapter(cwd="D:/proj", model="flash")
+    assert isinstance(adapter, AgentAdapter)
 
     async def run():
-        reply = await runner.ask("review auth.py")
-        assert reply == "Antigravity real reply!"
-        assert captured["api_key"] == "gem-test-key"
-        assert captured["model"] == "pro"
-        assert captured["workspaces"] == ["D:/proj"]
-        assert runner.last_conversation_id == "sdk-conv-42"
-        await runner.aclose()
+        r1 = await adapter.ask("first prompt")
+        assert r1 == "reply #1"
+        assert adapter.conversation_id == "agy-conv-1"
+        assert "--output-format" in seen_cmds[0] and "json" in seen_cmds[0]
+        assert "--conversation" not in seen_cmds[0]
+
+        # Turn 2 and model switch MUST keep --conversation agy-conv-1.
+        r2 = await adapter.ask("follow up")
+        assert r2 == "reply #2"
+        assert "--conversation" in seen_cmds[1] and "agy-conv-1" in seen_cmds[1]
+        adapter.model = "pro"
+        await adapter.ask("with pro")
+        assert "--conversation" in seen_cmds[2] and "agy-conv-1" in seen_cmds[2]
+        assert "--model" in seen_cmds[2] and "pro" in seen_cmds[2]
+
+        # Stale desktop UUID self-heals by clearing conversation_id and retrying once fresh.
+        adapter.conversation_id = "stale-desktop-uuid"
+        r_heal = await adapter.ask("after restoring old chat")
+        assert r_heal == "reply #5"
+        assert "--conversation" in seen_cmds[3] and "stale-desktop-uuid" in seen_cmds[3]
+        assert "--conversation" not in seen_cmds[4]
+        assert adapter.conversation_id == "agy-conv-2"
+
+        # Non-stale error status still raises RuntimeError.
+        try:
+            await adapter.ask("fail")
+            raise AssertionError("expected RuntimeError")
+        except RuntimeError as e:
+            assert "boom" in str(e)
+
+        # Explicit reset_session() starts a fresh conversation.
+        adapter.reset_session()
+        assert adapter.conversation_id == ""
+        await adapter.ask("brand new")
+        assert "--conversation" not in seen_cmds[6]
+
+    asyncio.run(run())
+
+
+def test_opencode_and_claude_adapters_satisfy_shared_protocol_and_sessions(monkeypatch):
+    oc = OpenCodeAdapter()
+    cl = ClaudeAdapter()
+    ag = AntigravityAdapter()
+    assert isinstance(oc, AgentAdapter)
+    assert isinstance(cl, AgentAdapter)
+    assert isinstance(ag, AgentAdapter)
+
+    oc_cmds: list[list[str]] = []
+    cl_cmds: list[list[str]] = []
+
+    async def fake_oc(cmd: list[str], *, cwd: str | None = None, timeout_s: float = 120.0):
+        oc_cmds.append(list(cmd))
+        return 0, json.dumps({"type": "text", "sessionID": "oc-sess-1", "part": {"text": "ok"}}), ""
+
+    async def fake_cl(cmd: list[str], *, cwd: str | None = None, timeout_s: float = 120.0):
+        cl_cmds.append(list(cmd))
+        return 0, json.dumps({"result": "ok", "session_id": "cl-sess-1"}), ""
+
+    monkeypatch.setattr("voice_agent.providers.agents.opencode.resolve_opencode_executable", lambda: "opencode.exe")
+    monkeypatch.setattr("voice_agent.providers.agents.opencode.run_cli", fake_oc)
+    monkeypatch.setattr("voice_agent.providers.agents.claude.resolve_executable", lambda *a: "claude.exe")
+    monkeypatch.setattr("voice_agent.providers.agents.claude.run_cli", fake_cl)
+
+    async def run():
+        await oc.ask("hi")
+        await oc.ask("next")
+        assert "--session" in oc_cmds[1] and "oc-sess-1" in oc_cmds[1]
+        oc.reset_session()
+        assert oc.conversation_id == ""
+
+        await cl.ask("hi")
+        await cl.ask("next")
+        assert "--resume" in cl_cmds[1] and "cl-sess-1" in cl_cmds[1]
+        cl.reset_session()
+        assert cl.conversation_id == ""
 
     asyncio.run(run())

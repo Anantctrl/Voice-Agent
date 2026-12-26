@@ -172,6 +172,8 @@ class VoiceSessionCoordinator:
         self.active_tasks: set[asyncio.Task] = set()
         self._ingest_task: asyncio.Task | None = None
         self._running = False
+        self._last_tts_error = False
+        self.last_proactive_result: str = "acked"
         self.on_assistant_text = on_assistant_text
         self.on_telemetry = on_telemetry
 
@@ -656,7 +658,18 @@ class VoiceSessionCoordinator:
             # Suspicion window: flushed echo tails outlive playback state.
             # Judge them strictly or they commit as ghost turns and loop.
             playing = (time.monotonic() - self._last_barge_ts) < self.barge_in_suspicion_s
-        reference = self._echo_reference() or self.state.last_assistant_text
+        # While speaking, compare against the full recent ring; while idle,
+        # compare only against the latest utterance so older turns/chat lists
+        # never eat genuine follow-up commands.
+        if playing:
+            reference = self._echo_reference() or self.state.last_assistant_text
+        else:
+            latest_recent = self._recent_assistant[-1] if self._recent_assistant else ""
+            reference = (
+                latest_recent
+                or self.state.current_spoken
+                or self.state.last_assistant_text
+            )
         short = len(self._norm_words(text)) < 4
         tsb = None
         if self._last_barge_ts is not None:
@@ -714,8 +727,9 @@ class VoiceSessionCoordinator:
                 # Skip echo-text matching only; validator above still ran.
                 # Falls through to the shared commit below (single counting).
                 pass
-            else:
-                # First peel echo glued to real speech ("...today? I need X" -> "I need X").
+            elif playing or since_play < 1.5:
+                # Only peel echo prefixes during playback or the brief 1.5s
+                # acoustic tail — stale words never match fresh commands.
                 stripped = self._strip_echo_prefix(text, reference)
                 if not stripped:
                     self.metrics.count("turn_dropped:echo-prefix")
@@ -878,6 +892,7 @@ class VoiceSessionCoordinator:
         self.state.status = SessionStatus.SPEAKING
         if self._speech_started_ts is None:
             self._speech_started_ts = time.perf_counter()
+        self._last_tts_error = False
         got_audio = False
         try:
             async for pcm in self.tts.synthesize_stream(phrase):
@@ -889,6 +904,7 @@ class VoiceSessionCoordinator:
         except asyncio.CancelledError:
             pass
         except Exception as e:
+            self._last_tts_error = True
             log.warning("tts synthesize failed: %s: %s", type(e).__name__, str(e)[:160])
         if not got_audio:
             if not self.state.is_stale(gen_id):
@@ -904,20 +920,27 @@ class VoiceSessionCoordinator:
 
         Waits until the current turn/playback finishes (up to ``wait_idle_s``),
         then streams through the chunker and TTS with full barge-in and echo
-        tracking. Returns ``True`` if any phrase was spoken.
+        tracking. Returns ``True`` if any phrase played audio, and records the
+        detailed delivery outcome on ``self.last_proactive_result`` (``acked``,
+        ``busy``, ``barge_in``, ``tts_error``, or ``stopped``).
         """
         deadline = time.monotonic() + max(0.0, wait_idle_s)
         while self._running and self._is_busy():
             if time.monotonic() >= deadline:
+                self.last_proactive_result = "busy"
                 self._dbg("[proactive] skipped — session stayed busy")
                 return False
             await asyncio.sleep(0.15)
         if not self._running:
+            self.last_proactive_result = "stopped"
             return False
 
         gen_id = self.state.new_generation()
         chunker = AdaptiveClauseChunker()
         spoken_parts: list[str] = []
+        any_audio = False
+        any_tts_error = False
+        attempted = False
         self.state.status = SessionStatus.THINKING
         self.state.current_spoken = ""
         try:
@@ -926,20 +949,34 @@ class VoiceSessionCoordinator:
                     break
                 for phrase in chunker.push(token):
                     if self.state.is_stale(gen_id):
-                        return bool(spoken_parts)
-                    spoken_parts.append(phrase)
-                    self.state.current_spoken = " ".join(spoken_parts)
-                    await self._synthesize_and_play(phrase, gen_id)
+                        break
+                    attempted = True
+                    self.state.current_spoken = " ".join([*spoken_parts, phrase])
+                    played = await self._synthesize_and_play(phrase, gen_id)
+                    if self._last_tts_error:
+                        any_tts_error = True
+                    if played:
+                        any_audio = True
+                        spoken_parts.append(phrase)
+                        self.state.current_spoken = " ".join(spoken_parts)
             if self._running and not self.state.is_stale(gen_id):
                 for phrase in chunker.flush():
                     if self.state.is_stale(gen_id):
-                        return bool(spoken_parts)
-                    spoken_parts.append(phrase)
-                    self.state.current_spoken = " ".join(spoken_parts)
-                    await self._synthesize_and_play(phrase, gen_id)
+                        break
+                    attempted = True
+                    self.state.current_spoken = " ".join([*spoken_parts, phrase])
+                    played = await self._synthesize_and_play(phrase, gen_id)
+                    if self._last_tts_error:
+                        any_tts_error = True
+                    if played:
+                        any_audio = True
+                        spoken_parts.append(phrase)
+                        self.state.current_spoken = " ".join(spoken_parts)
         except asyncio.CancelledError:
+            self.last_proactive_result = "acked" if any_audio else "stopped"
             raise
         except Exception as e:
+            any_tts_error = True
             log.warning("proactive speech failed: %s: %s", type(e).__name__, str(e)[:160])
         finally:
             spoken = " ".join(spoken_parts).strip()
@@ -954,7 +991,18 @@ class VoiceSessionCoordinator:
                         r = self.on_assistant_text(spoken)
                         if asyncio.iscoroutine(r):
                             await r
-        return bool(spoken_parts)
+
+        if not self._running:
+            self.last_proactive_result = "acked" if any_audio else "stopped"
+        elif self.state.is_stale(gen_id):
+            self.last_proactive_result = "acked" if any_audio else "barge_in"
+        elif any_audio:
+            self.last_proactive_result = "acked"
+        elif any_tts_error or attempted:
+            self.last_proactive_result = "tts_error"
+        else:
+            self.last_proactive_result = "acked"
+        return any_audio
 
     def _enqueue_stt(self, chunk: bytes) -> None:
         """Never block the ingest loop on the network: drop oldest and count it."""
