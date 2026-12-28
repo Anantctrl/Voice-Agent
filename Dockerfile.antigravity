@@ -1,0 +1,43 @@
+# Separate Antigravity service container (Linux `agy` CLI behind a zero-dependency HTTP bridge)
+FROM python:3.11-slim
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PYTHONPATH=/app/src \
+    PATH="/home/appuser/.local/bin:${PATH}" \
+    ANTIGRAVITY_SERVICE_HOST=0.0.0.0 \
+    ANTIGRAVITY_SERVICE_PORT=8780 \
+    ANTIGRAVITY_WORKDIR=/workspace
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends bash ca-certificates curl \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN useradd --create-home --shell /bin/bash appuser \
+    && mkdir -p /app/src/voice_agent/providers /workspace /home/appuser/.gemini /home/appuser/.local/bin \
+    && chown -R appuser:appuser /app /workspace /home/appuser
+
+# Copy only the agent adapter + HTTP service (zero audio/VAD/Groq/TTS dependencies in this container).
+COPY --chown=appuser:appuser src/voice_agent/providers/__init__.py /app/src/voice_agent/providers/__init__.py
+COPY --chown=appuser:appuser src/voice_agent/providers/agents /app/src/voice_agent/providers/agents
+COPY --chown=appuser:appuser src/voice_agent/services /app/src/voice_agent/services
+
+# Image-local empty __init__.py avoids importing pydantic-settings from the full package root.
+RUN touch /app/src/voice_agent/__init__.py \
+    && chown appuser:appuser /app/src/voice_agent/__init__.py
+
+USER appuser
+
+# Install Linux `agy` CLI when INSTALL_AGY=1 (skip with --build-arg INSTALL_AGY=0 for offline builds).
+ARG INSTALL_AGY=1
+RUN if [ "$INSTALL_AGY" = "1" ]; then \
+        curl -fsSL https://antigravity.google/cli/install.sh | bash; \
+    fi
+
+WORKDIR /app
+EXPOSE 8780
+
+HEALTHCHECK --interval=10s --timeout=3s --start-period=5s --retries=3 \
+    CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8780/health', timeout=2).read()"
+
+CMD ["python", "-m", "voice_agent.services.antigravity_server"]

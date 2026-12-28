@@ -1,0 +1,59 @@
+services:
+  antigravity-service:
+    build:
+      context: .
+      dockerfile: Dockerfile.antigravity
+      args:
+        INSTALL_AGY: ${INSTALL_AGY:-1}
+    container_name: voice-agent-antigravity
+    environment:
+      ANTIGRAVITY_SERVICE_HOST: "0.0.0.0"
+      ANTIGRAVITY_SERVICE_PORT: "8780"
+      ANTIGRAVITY_WORKDIR: "/workspace"
+      ANTIGRAVITY_TIMEOUT_S: "${AGENT_TIMEOUT_S:-120}"
+      ANTIGRAVITY_OUTPUT_FORMAT: "${AGENT_ANTIGRAVITY_OUTPUT_FORMAT:-json}"
+      ANTIGRAVITY_SERVICE_TOKEN: "${AGENT_ANTIGRAVITY_SERVICE_TOKEN:-}"
+    ports:
+      - "127.0.0.1:8780:8780"
+    volumes:
+      # Persists one-time `agy` sign-in and CLI conversation history across restarts.
+      - antigravity_data:/home/appuser/.gemini
+      # Separate workspace volume so host `.env` secrets are never exposed to the agent container.
+      - antigravity_workspace:/workspace
+    networks:
+      - voice-net
+    restart: unless-stopped
+
+  voice-agent:
+    build:
+      context: .
+      dockerfile: Dockerfile.voice-agent
+    container_name: voice-agent-core
+    depends_on:
+      antigravity-service:
+        condition: service_healthy
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      AGENT_BACKEND: "${AGENT_BACKEND:-antigravity}"
+      AGENT_ANTIGRAVITY_SERVICE_URL: "http://antigravity-service:8780"
+      AGENT_ANTIGRAVITY_SERVICE_TOKEN: "${AGENT_ANTIGRAVITY_SERVICE_TOKEN:-}"
+      # Container-to-container replies arrive via HTTP + AckMessageQueue instead of host loopback hook.
+      AGENT_HOOK_ENABLED: "0"
+      AGENT_AUTO_FALLBACK: "${AGENT_AUTO_FALLBACK:-1}"
+    volumes:
+      - voice_agent_data:/home/appuser/.voice_agent
+    networks:
+      - voice-net
+    stdin_open: true
+    tty: true
+
+networks:
+  voice-net:
+    driver: bridge
+
+volumes:
+  antigravity_data:
+  antigravity_workspace:
+  voice_agent_data:

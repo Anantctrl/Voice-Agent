@@ -115,6 +115,8 @@ class AgentConfig(BaseSettings):
     agent_hook_endpoint_path: str = ""
     agent_auto_fallback: bool = True
     agent_antigravity_output_format: Literal["json", "stream-json"] = "json"
+    agent_antigravity_service_url: str = ""
+    agent_antigravity_service_token: str = ""
     gemini_api_key: str = Field(default="", alias="GEMINI_API_KEY")
     voice_summary_prompt: str = (
         "You have a feature of a voice AI agent acting as the spoken interface for "
