@@ -1,0 +1,17 @@
+# Never copy secrets or local virtualenvs into Docker build contexts
+.env
+.env.*
+!.env.example
+.git
+.gitignore
+.venv
+__pycache__
+*.pyc
+*.pyo
+*.pyd
+*.egg-info
+.pytest_cache
+.mypy_cache
+.ruff_cache
+*.onnx
+tests

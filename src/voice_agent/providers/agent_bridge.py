@@ -125,6 +125,8 @@ class AgentBridgeLLM:
         enable_llm_router: bool = True,
         auto_fallback_to_groq: bool = True,
         antigravity_output_format: OutputFormat = "json",
+        antigravity_service_url: str = "",
+        antigravity_service_token: str = "",
         router: GroqRouter | None = None,
         adapters: dict[str, AgentAdapter] | None = None,
         runners: dict[str, Any] | None = None,
@@ -226,6 +228,8 @@ class AgentBridgeLLM:
                     timeout_s=timeout_s,
                     model=self.models["antigravity"],
                     output_format=antigravity_output_format,
+                    service_url=antigravity_service_url,
+                    service_token=antigravity_service_token,
                 ),
                 "opencode": OpenCodeAdapter(
                     cwd=workdir,

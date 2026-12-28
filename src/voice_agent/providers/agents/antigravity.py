@@ -17,7 +17,7 @@ OutputFormat = Literal["json", "stream-json"]
 
 
 def resolve_agy_executable() -> str | None:
-    """Find ``agy`` on PATH, or in Windows' default per-user install dir."""
+    """Find ``agy`` on PATH or in default per-user install directories."""
     found = resolve_executable("agy.cmd", "agy.exe", "agy")
     if found is not None:
         return found
@@ -26,6 +26,9 @@ def resolve_agy_executable() -> str | None:
         candidate = os.path.join(local_app, "agy", "bin", "agy.exe")
         if os.path.isfile(candidate):
             return candidate
+    posix_candidate = os.path.join(os.path.expanduser("~"), ".local", "bin", "agy")
+    if os.path.isfile(posix_candidate) and os.access(posix_candidate, os.X_OK):
+        return posix_candidate
     return None
 
 
@@ -135,7 +138,7 @@ def _result_from_obj(obj: dict[str, Any], *, fallback: str) -> AgentResult:
 
 
 class AntigravityAdapter:
-    """Runs Antigravity strictly through ``agy -p`` with structured JSON output."""
+    """Runs Antigravity via local ``agy -p`` or a remote ``antigravity-service`` container."""
 
     name: AgentBackend = "antigravity"
 
@@ -145,11 +148,15 @@ class AntigravityAdapter:
         timeout_s: float = 120.0,
         model: str = "",
         output_format: OutputFormat = "json",
+        service_url: str = "",
+        service_token: str = "",
     ):
         self.cwd = cwd or None
         self.timeout_s = timeout_s
         self.model = model
         self.output_format: OutputFormat = output_format
+        self.service_url = (service_url or "").strip().rstrip("/")
+        self.service_token = (service_token or "").strip()
         self.conversation_id = ""
         self.last_result: AgentResult | None = None
 
@@ -158,6 +165,14 @@ class AntigravityAdapter:
         self.last_result = None
 
     def connection_status(self) -> dict[str, Any]:
+        if self.service_url:
+            return {
+                "cli_available": False,
+                "active_path": "remote_service",
+                "service_url": self.service_url,
+                "output_format": self.output_format,
+                "conversation_id": self.conversation_id,
+            }
         exe = resolve_agy_executable()
         return {
             "cli_available": exe is not None,
@@ -174,7 +189,56 @@ class AntigravityAdapter:
             cmd.extend(["--conversation", conv_id])
         return cmd
 
+    async def _ask_remote(self, prompt: str) -> str:
+        import httpx
+
+        url = f"{self.service_url}/ask"
+        headers: dict[str, str] = {"Content-Type": "application/json"}
+        if self.service_token:
+            headers["X-Bridge-Token"] = self.service_token
+        payload = {
+            "prompt": prompt,
+            "model": self.model,
+            "conversation_id": self.conversation_id,
+            "output_format": self.output_format,
+        }
+        try:
+            async with httpx.AsyncClient(timeout=self.timeout_s + 5.0) as client:
+                resp = await client.post(url, json=payload, headers=headers)
+        except (httpx.ConnectError, httpx.ConnectTimeout) as e:
+            raise AgentUnavailableError(
+                f"Antigravity service unreachable at {self.service_url}: {e}"
+            ) from e
+        except httpx.TimeoutException as e:
+            raise RuntimeError(
+                f"Antigravity service timed out after {self.timeout_s:.0f}s"
+            ) from e
+
+        try:
+            data = resp.json()
+        except ValueError:
+            data = {}
+        if resp.status_code == 503:
+            raise AgentUnavailableError(
+                str(data.get("error") or "Antigravity service reported CLI unavailable.")
+            )
+        if resp.status_code >= 400 or not data.get("ok", True):
+            raise RuntimeError(
+                str(data.get("error") or f"Antigravity service HTTP {resp.status_code}")
+            )
+        conv_id = str(data.get("conversation_id") or "").strip()
+        text = str(data.get("text") or "").strip()
+        status = str(data.get("status") or "done")
+        self.last_result = AgentResult(
+            text=text, conversation_id=conv_id, status=status, raw=data
+        )
+        if conv_id:
+            self.conversation_id = conv_id
+        return text or "Antigravity returned an empty response."
+
     async def ask(self, prompt: str) -> str:
+        if self.service_url:
+            return await self._ask_remote(prompt)
         exe = resolve_agy_executable()
         if exe is None:
             raise AgentUnavailableError(
