@@ -17,7 +17,8 @@ RUN useradd --create-home --shell /bin/bash appuser \
     && mkdir -p /app/src/voice_agent/providers /workspace /home/appuser/.gemini /home/appuser/.local/bin \
     && chown -R appuser:appuser /app /workspace /home/appuser
 
-# Copy only the agent adapter + HTTP service (zero audio/VAD/Groq/TTS dependencies in this container).
+# Copy only observability + agent adapter + HTTP service (zero audio/VAD/Groq/TTS dependencies).
+COPY --chown=appuser:appuser src/voice_agent/observability /app/src/voice_agent/observability
 COPY --chown=appuser:appuser src/voice_agent/providers/__init__.py /app/src/voice_agent/providers/__init__.py
 COPY --chown=appuser:appuser src/voice_agent/providers/agents /app/src/voice_agent/providers/agents
 COPY --chown=appuser:appuser src/voice_agent/services /app/src/voice_agent/services

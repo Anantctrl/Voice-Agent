@@ -25,7 +25,10 @@ def _lenient_bool(v) -> bool:
 class AgentConfig(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
-    @field_validator("aec_enabled", "agent_hook_enabled", "agent_auto_fallback", mode="before")
+    @field_validator(
+        "aec_enabled", "agent_hook_enabled", "agent_auto_fallback", "metrics_enabled",
+        mode="before",
+    )
     @classmethod
     def _coerce_bool(cls, v):
         return _lenient_bool(v)
@@ -118,6 +121,11 @@ class AgentConfig(BaseSettings):
     agent_antigravity_service_url: str = ""
     agent_antigravity_service_token: str = ""
     gemini_api_key: str = Field(default="", alias="GEMINI_API_KEY")
+
+    # ---- Observability (Prometheus exporter) ----
+    metrics_enabled: bool = False
+    metrics_host: str = "127.0.0.1"
+    metrics_port: int = 9108
     voice_summary_prompt: str = (
         "You have a feature of a voice AI agent acting as the spoken interface for "
         "a coding AI agent ({agent_name}). Do NOT read the whole response verbatim. "

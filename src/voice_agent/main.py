@@ -22,6 +22,11 @@ import time
 from voice_agent.audio.device import AudioDeviceManager
 from voice_agent.audio.dsp import pcm16_rms
 from voice_agent.config import AgentConfig
+from voice_agent.observability.metrics import Metrics
+from voice_agent.observability.prometheus import (
+    MetricsExporterServer,
+    render_voice_agent_metrics,
+)
 from voice_agent.pipeline.session import VoiceSessionCoordinator
 from voice_agent.providers.agent_bridge import (
     AgentBackend,
@@ -292,6 +297,21 @@ async def run_live(cfg: AgentConfig, debug: bool = False,
             endpoint_path=cfg.agent_hook_endpoint_path or None,
         )
 
+    metrics_server: MetricsExporterServer | None = None
+    live_started = time.monotonic()
+    if cfg.metrics_enabled:
+        metrics_server = MetricsExporterServer(
+            lambda: render_voice_agent_metrics(
+                metrics=session.metrics,
+                buffer_stats_fn=llm.response_buffer.stats,
+                queue_stats_fn=llm.message_queue.stats,
+                backend_fn=lambda: llm.backend,
+                start_time=live_started,
+            ),
+            host=cfg.metrics_host,
+            port=cfg.metrics_port,
+        )
+
     stop_event = asyncio.Event()
 
     async def _run_queue_worker() -> None:
@@ -325,6 +345,9 @@ async def run_live(cfg: AgentConfig, debug: bool = False,
 
     queue_task: asyncio.Task[None] | None = None
     try:
+        if metrics_server is not None:
+            metrics_url = await metrics_server.start()
+            print(f"{DIM} [metrics] Prometheus exporter listening at {metrics_url}{RESET}")
         if hook_receiver is not None:
             hook_url = await hook_receiver.start()
             llm.hook_listening_url = hook_url
@@ -346,6 +369,9 @@ async def run_live(cfg: AgentConfig, debug: bool = False,
         if hook_receiver is not None:
             with contextlib.suppress(Exception):
                 await asyncio.wait_for(hook_receiver.stop(), 2.0)
+        if metrics_server is not None:
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(metrics_server.stop(), 2.0)
         try:
             await asyncio.wait_for(session.stop(), 3.0)
         except Exception as e:
@@ -455,9 +481,27 @@ async def run_text(
             port=cfg.agent_hook_port,
             endpoint_path=cfg.agent_hook_endpoint_path or None,
         )
+    text_metrics = Metrics()
+    text_started = time.monotonic()
+    metrics_server: MetricsExporterServer | None = None
+    if cfg.metrics_enabled:
+        metrics_server = MetricsExporterServer(
+            lambda: render_voice_agent_metrics(
+                metrics=text_metrics,
+                buffer_stats_fn=llm.response_buffer.stats,
+                queue_stats_fn=llm.message_queue.stats,
+                backend_fn=lambda: llm.backend,
+                start_time=text_started,
+            ),
+            host=cfg.metrics_host,
+            port=cfg.metrics_port,
+        )
     print(f"{CYAN}Text mode ready (no mic required; Groq answers automatically if Antigravity is off). Type 'quit' to exit.{RESET}")
     queue_task = asyncio.create_task(_run_text_queue_worker(), name="text-message-queue-worker")
     try:
+        if metrics_server is not None:
+            metrics_url = await metrics_server.start()
+            print(f"{DIM} [metrics] Prometheus exporter listening at {metrics_url}{RESET}")
         if hook_receiver is not None:
             hook_url = await hook_receiver.start()
             llm.hook_listening_url = hook_url
@@ -472,9 +516,12 @@ async def run_text(
                 continue
             if user_text.lower() in {"exit", "quit", ":q"}:
                 break
+            t0 = time.perf_counter()
             parts: list[str] = []
             async for tok in llm.stream_response(user_text):
                 parts.append(tok)
+            text_metrics.count("turn_committed")
+            text_metrics.sample("ttfa_ms", (time.perf_counter() - t0) * 1000.0)
             spoken = "".join(parts).strip()
             if spoken:
                 print(f"{GREEN}assistant:{RESET} {spoken}")
@@ -488,6 +535,9 @@ async def run_text(
         if hook_receiver is not None:
             with contextlib.suppress(Exception):
                 await asyncio.wait_for(hook_receiver.stop(), 2.0)
+        if metrics_server is not None:
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(metrics_server.stop(), 2.0)
         with contextlib.suppress(Exception):
             await llm.aclose()
     return 0

@@ -203,7 +203,7 @@ class AntigravityAdapter:
             "output_format": self.output_format,
         }
         try:
-            async with httpx.AsyncClient(timeout=self.timeout_s + 5.0) as client:
+            async with httpx.AsyncClient(timeout=self.timeout_s + 15.0) as client:
                 resp = await client.post(url, json=payload, headers=headers)
         except (httpx.ConnectError, httpx.ConnectTimeout) as e:
             raise AgentUnavailableError(

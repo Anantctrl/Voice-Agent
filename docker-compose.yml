@@ -13,6 +13,7 @@ services:
       ANTIGRAVITY_TIMEOUT_S: "${AGENT_TIMEOUT_S:-120}"
       ANTIGRAVITY_OUTPUT_FORMAT: "${AGENT_ANTIGRAVITY_OUTPUT_FORMAT:-json}"
       ANTIGRAVITY_SERVICE_TOKEN: "${AGENT_ANTIGRAVITY_SERVICE_TOKEN:-}"
+      ANTIGRAVITY_MAX_CONCURRENT: "${ANTIGRAVITY_MAX_CONCURRENT:-8}"
     ports:
       - "127.0.0.1:8780:8780"
     volumes:
@@ -42,12 +43,90 @@ services:
       # Container-to-container replies arrive via HTTP + AckMessageQueue instead of host loopback hook.
       AGENT_HOOK_ENABLED: "0"
       AGENT_AUTO_FALLBACK: "${AGENT_AUTO_FALLBACK:-1}"
+      METRICS_ENABLED: "1"
+      METRICS_HOST: "0.0.0.0"
+      METRICS_PORT: "9108"
+    ports:
+      - "127.0.0.1:9108:9108"
     volumes:
       - voice_agent_data:/home/appuser/.voice_agent
     networks:
       - voice-net
     stdin_open: true
     tty: true
+
+  prometheus:
+    image: prom/prometheus:v3.2.1
+    container_name: voice-agent-prometheus
+    command:
+      - "--config.file=/etc/prometheus/prometheus.yml"
+      - "--storage.tsdb.path=/prometheus"
+      - "--storage.tsdb.retention.time=7d"
+    ports:
+      - "127.0.0.1:9090:9090"
+    volumes:
+      - ./monitoring/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus_data:/prometheus
+    networks:
+      - voice-net
+    restart: unless-stopped
+
+  grafana:
+    image: grafana/grafana:11.5.2
+    container_name: voice-agent-grafana
+    depends_on:
+      - prometheus
+    environment:
+      GF_SECURITY_ADMIN_USER: "${GRAFANA_ADMIN_USER:-admin}"
+      GF_SECURITY_ADMIN_PASSWORD: "${GRAFANA_ADMIN_PASSWORD:-admin}"
+      GF_USERS_ALLOW_SIGN_UP: "false"
+    ports:
+      - "127.0.0.1:3000:3000"
+    volumes:
+      - ./monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./monitoring/grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafana_data:/var/lib/grafana
+    networks:
+      - voice-net
+    restart: unless-stopped
+
+  locust:
+    image: locustio/locust:2.32.10
+    container_name: voice-agent-locust
+    profiles: ["loadtest"]
+    depends_on:
+      antigravity-service:
+        condition: service_healthy
+    environment:
+      ANTIGRAVITY_SERVICE_TOKEN: "${AGENT_ANTIGRAVITY_SERVICE_TOKEN:-}"
+      EXPECT_UNAVAILABLE: "${EXPECT_UNAVAILABLE:-1}"
+      VOICE_AGENT_METRICS_URL: "http://voice-agent:9108"
+    ports:
+      - "127.0.0.1:8089:8089"
+    volumes:
+      - ./loadtest/locustfile.py:/mnt/locust/locustfile.py:ro
+    command: -f /mnt/locust/locustfile.py --host http://antigravity-service:8780
+    networks:
+      - voice-net
+
+  k6:
+    image: grafana/k6:0.57.0
+    container_name: voice-agent-k6
+    profiles: ["loadtest"]
+    depends_on:
+      antigravity-service:
+        condition: service_healthy
+    environment:
+      BASE_URL: "http://antigravity-service:8780"
+      BRIDGE_TOKEN: "${AGENT_ANTIGRAVITY_SERVICE_TOKEN:-}"
+      EXPECT_UNAVAILABLE: "${EXPECT_UNAVAILABLE:-1}"
+      VUS: "${K6_VUS:-5}"
+      DURATION: "${K6_DURATION:-30s}"
+    volumes:
+      - ./loadtest/k6:/scripts:ro
+    command: run /scripts/script.js
+    networks:
+      - voice-net
 
 networks:
   voice-net:
@@ -57,3 +136,5 @@ volumes:
   antigravity_data:
   antigravity_workspace:
   voice_agent_data:
+  prometheus_data:
+  grafana_data:

@@ -193,6 +193,37 @@ Runs **Voice-Agent** and **Antigravity** in isolated containers over a private C
 - Permissions & Sandbox: https://antigravity.google/docs/permissions.md · https://antigravity.google/docs/sandbox.md
 - Python SDK: https://github.com/google-antigravity/antigravity-sdk-python
 
+## Observability & Load Testing (Prometheus, Grafana, Locust, k6)
+
+### Prometheus & Grafana (live metrics)
+- **`antigravity-service`** exposes `GET /metrics` on `:8780` (`antigravity_cli_available`, `antigravity_in_flight_requests`, `antigravity_requests_total`, `antigravity_request_duration_seconds_*`).
+- **`voice-agent`** exposes `GET /metrics` on `:9108` when `METRICS_ENABLED=1` (enabled automatically in Docker Compose; exports `voice_agent_events_total`, `voice_agent_ttfa_ms`, `voice_agent_buffer_*`, `voice_agent_queue_*`, and `voice_agent_bridge_backend_info`).
+- **Start monitoring:**
+  ```bash
+  docker compose up -d antigravity-service prometheus grafana
+  ```
+  - Prometheus UI: `http://127.0.0.1:9090` (config: `monitoring/prometheus/prometheus.yml`)
+  - Grafana UI: `http://127.0.0.1:3000` (default `admin` / `admin`, override via `GRAFANA_ADMIN_USER` / `GRAFANA_ADMIN_PASSWORD`; auto-loads **Voice-Agent & Antigravity Overview** dashboard from `monitoring/grafana/dashboards/voice-agent.json`).
+
+### Locust (Python load testing)
+```bash
+# Via Docker Compose web UI (http://127.0.0.1:8089):
+docker compose --profile loadtest up locust
+
+# Or locally (pip install -e ".[loadtest]"):
+EXPECT_UNAVAILABLE=1 locust -f loadtest/locustfile.py --host http://127.0.0.1:8780 --headless -u 5 -r 1 -t 20s
+```
+
+### Grafana k6 (JS load testing with thresholds)
+```bash
+# Via Docker Compose (profiles keep load tests off during normal `up`):
+docker compose --profile loadtest run --rm k6
+
+# Override load parameters:
+K6_VUS=10 K6_DURATION=60s EXPECT_UNAVAILABLE=0 docker compose --profile loadtest run --rm k6
+```
+*(Set `EXPECT_UNAVAILABLE=1` when `antigravity-service` was built with `INSTALL_AGY=0` so expected HTTP `503` responses pass checks cleanly.)*
+
 ## Voice / Text Commands
 
 - **Switch backend:** `"switch to antigravity"`, `"switch to groq"` (or `"default mode"`)
