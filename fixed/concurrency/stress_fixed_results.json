@@ -1,0 +1,2278 @@
+[
+  {
+    "name": "burst5",
+    "wall": 11.0,
+    "concurrency": 5,
+    "launch_gap": 0.0,
+    "ok200": 5,
+    "busy429": 0,
+    "other": 0,
+    "match": 5,
+    "total": 5,
+    "results": [
+      {
+        "id": "burst5-1",
+        "status": 200,
+        "ok": true,
+        "code": "",
+        "elapsed": 11.0,
+        "text": "OK-burst5-1",
+        "error": "",
+        "match": true
+      },
+      {
+        "id": "burst5-2",
+        "status": 200,
+        "ok": true,
+        "code": "",
+        "elapsed": 9.95,
+        "text": "OK-burst5-2",
+        "error": "",
+        "match": true
+      },
+      {
+        "id": "burst5-3",
+        "status": 200,
+        "ok": true,
+        "code": "",
+        "elapsed": 9.41,
+        "text": "OK-burst5-3",
+        "error": "",
+        "match": true
+      },
+      {
+        "id": "burst5-4",
+        "status": 200,
+        "ok": true,
+        "code": "",
+        "elapsed": 9.89,
+        "text": "OK-burst5-4",
+        "error": "",
+        "match": true
+      },
+      {
+        "id": "burst5-5",
+        "status": 200,
+        "ok": true,
+        "code": "",
+        "elapsed": 10.95,
+        "text": "OK-burst5-5",
+        "error": "",
+        "match": true
+      }
+    ],
+    "health": [
+      200,
+      "{\"ok\": true, \"service\": \"antigravity\", \"cli_available\": true, \"active_path\": \"agy_cli\", \"output_format\": \"json\", \"conversation_id\": \"\", \"active_asks\": 0, \"max_concurrent_requests\": 8, \"saturated\": false, \"rejected_total\": 0}",
+      0.02
+    ]
+  },
+  {
+    "name": "burst10",
+    "wall": 13.11,
+    "concurrency": 10,
+    "launch_gap": 0.0,
+    "ok200": 0,
+    "busy429": 2,
+    "other": 8,
+    "match": 0,
+    "total": 10,
+    "results": [
+      {
+        "id": "burst10-1",
+        "status": 502,
+        "ok": false,
+        "code": "agent_error",
+        "elapsed": 12.91,
+        "text": "",
+        "error": "Antigravity error: Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 145h52m44s.",
+        "match": false
+      },
+      {
+        "id": "burst10-2",
+        "status": 502,
+        "ok": false,
+        "code": "agent_error",
+        "elapsed": 6.98,
+        "text": "",
+        "error": "Antigravity error: Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 145h52m50s.",
+        "match": false
+      },
+      {
+        "id": "burst10-3",
+        "status": 502,
+        "ok": false,
+        "code": "agent_error",
+        "elapsed": 12.89,
+        "text": "",
+        "error": "Antigravity error: Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 145h52m44s.",
+        "match": false
+      },
+      {
+        "id": "burst10-4",
+        "status": 502,
+        "ok": false,
+        "code": "agent_error",
+        "elapsed": 7.8,
+        "text": "",
+        "error": "Antigravity error: Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 145h52m49s.",
+        "match": false
+      },
+      {
+        "id": "burst10-5",
+        "status": 502,
+        "ok": false,
+        "code": "agent_error",
+        "elapsed": 7.52,
+        "text": "",
+        "error": "Antigravity error: Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 145h52m49s.",
+        "match": false
+      },
+      {
+        "id": "burst10-6",
+        "status": 502,
+        "ok": false,
+        "code": "agent_error",
+        "elapsed": 7.39,
+        "text": "",
+        "error": "Antigravity error: Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 145h52m49s.",
+        "match": false
+      },
+      {
+        "id": "burst10-7",
+        "status": 502,
+        "ok": false,
+        "code": "agent_error",
+        "elapsed": 13.09,
+        "text": "",
+        "error": "Antigravity error: Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 145h52m43s.",
+        "match": false
+      },
+      {
+        "id": "burst10-8",
+        "status": 502,
+        "ok": false,
+        "code": "agent_error",
+        "elapsed": 7.25,
+        "text": "",
+        "error": "Antigravity error: Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 145h52m49s.",
+        "match": false
+      },
+      {
+        "id": "burst10-9",
+        "status": 429,
+        "ok": false,
+        "code": "busy",
+        "elapsed": 0.02,
+        "text": "",
+        "error": "antigravity-service saturated (8/8 active)",
+        "match": false
+      },
+      {
+        "id": "burst10-10",
+        "status": 429,
+        "ok": false,
+        "code": "busy",
+        "elapsed": 0.02,
+        "text": "",
+        "error": "antigravity-service saturated (8/8 active)",
+        "match": false
+      }
+    ],
+    "health": [
+      200,
+      "{\"ok\": true, \"service\": \"antigravity\", \"cli_available\": true, \"active_path\": \"agy_cli\", \"output_format\": \"json\", \"conversation_id\": \"\", \"active_asks\": 0, \"max_concurrent_requests\": 8, \"saturated\": false, \"rejected_total\": 2}",
+      0.0
+    ]
+  },
+  {
+    "name": "burst20",
+    "wall": 11.34,
+    "concurrency": 20,
+    "launch_gap": 0.0,
+    "ok200": 0,
+    "busy429": 12,
+    "other": 8,
+    "match": 0,
+    "total": 20,
+    "results": [
+      {
+        "id": "burst20-1",
+        "status": 502,
+        "ok": false,
+        "code": "agent_error",
+        "elapsed": 5.39,
+        "text": "",
+        "error": "Antigravity error: Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 145h52m36s.",
+        "match": false
+      },
+      {
+        "id": "burst20-2",
+        "status": 502,
+        "ok": false,
+        "code": "agent_error",
+        "elapsed": 5.5,
+        "text": "",
+        "error": "Antigravity error: Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 145h52m36s.",
+        "match": false
+      },
+      {
+        "id": "burst20-3",
+        "status": 502,
+        "ok": false,
+        "code": "agent_error",
+        "elapsed": 5.92,
+        "text": "",
+        "error": "Antigravity error: Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 145h52m35s.",
+        "match": false
+      },
+      {
+        "id": "burst20-4",
+        "status": 502,
+        "ok": false,
+        "code": "agent_error",
+        "elapsed": 11.33,
+        "text": "",
+        "error": "Antigravity error: Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 145h52m30s.",
+        "match": false
+      },
+      {
+        "id": "burst20-5",
+        "status": 502,
+        "ok": false,
+        "code": "agent_error",
+        "elapsed": 10.58,
+        "text": "",
+        "error": "Antigravity error: Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 145h52m30s.",
+        "match": false
+      },
+      {
+        "id": "burst20-6",
+        "status": 502,
+        "ok": false,
+        "code": "agent_error",
+        "elapsed": 6.83,
+        "text": "",
+        "error": "Antigravity error: Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 145h52m35s.",
+        "match": false
+      },
+      {
+        "id": "burst20-7",
+        "status": 502,
+        "ok": false,
+        "code": "agent_error",
+        "elapsed": 4.67,
+        "text": "",
+        "error": "Antigravity error: Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 145h52m36s.",
+        "match": false
+      },
+      {
+        "id": "burst20-8",
+        "status": 429,
+        "ok": false,
+        "code": "busy",
+        "elapsed": 0.0,
+        "text": "",
+        "error": "antigravity-service saturated (8/8 active)",
+        "match": false
+      },
+      {
+        "id": "burst20-9",
+        "status": 429,
+        "ok": false,
+        "code": "busy",
+        "elapsed": 0.02,
+        "text": "",
+        "error": "antigravity-service saturated (8/8 active)",
+        "match": false
+      },
+      {
+        "id": "burst20-10",
+        "status": 502,
+        "ok": false,
+        "code": "agent_error",
+        "elapsed": 5.91,
+        "text": "",
+        "error": "Antigravity error: Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 145h52m36s.",
+        "match": false
+      },
+      {
+        "id": "burst20-11",
+        "status": 429,
+        "ok": false,
+        "code": "busy",
+        "elapsed": 0.02,
+        "text": "",
+        "error": "antigravity-service saturated (8/8 active)",
+        "match": false
+      },
+      {
+        "id": "burst20-12",
+        "status": 429,
+        "ok": false,
+        "code": "busy",
+        "elapsed": 0.02,
+        "text": "",
+        "error": "antigravity-service saturated (8/8 active)",
+        "match": false
+      },
+      {
+        "id": "burst20-13",
+        "status": 429,
+        "ok": false,
+        "code": "busy",
+        "elapsed": 0.02,
+        "text": "",
+        "error": "antigravity-service saturated (8/8 active)",
+        "match": false
+      },
+      {
+        "id": "burst20-14",
+        "status": 429,
+        "ok": false,
+        "code": "busy",
+        "elapsed": 0.02,
+        "text": "",
+        "error": "antigravity-service saturated (8/8 active)",
+        "match": false
+      },
+      {
+        "id": "burst20-15",
+        "status": 429,
+        "ok": false,
+        "code": "busy",
+        "elapsed": 0.02,
+        "text": "",
+        "error": "antigravity-service saturated (8/8 active)",
+        "match": false
+      },
+      {
+        "id": "burst20-16",
+        "status": 429,
+        "ok": false,
+        "code": "busy",
+        "elapsed": 0.02,
+        "text": "",
+        "error": "antigravity-service saturated (8/8 active)",
+        "match": false
+      },
+      {
+        "id": "burst20-17",
+        "status": 429,
+        "ok": false,
+        "code": "busy",
+        "elapsed": 0.02,
+        "text": "",
+        "error": "antigravity-service saturated (8/8 active)",
+        "match": false
+      },
+      {
+        "id": "burst20-18",
+        "status": 429,
+        "ok": false,
+        "code": "busy",
+        "elapsed": 0.02,
+        "text": "",
+        "error": "antigravity-service saturated (8/8 active)",
+        "match": false
+      },
+      {
+        "id": "burst20-19",
+        "status": 429,
+        "ok": false,
+        "code": "busy",
+        "elapsed": 0.02,
+        "text": "",
+        "error": "antigravity-service saturated (8/8 active)",
+        "match": false
+      },
+      {
+        "id": "burst20-20",
+        "status": 429,
+        "ok": false,
+        "code": "busy",
+        "elapsed": 0.02,
+        "text": "",
+        "error": "antigravity-service saturated (8/8 active)",
+        "match": false
+      }
+    ],
+    "health": [
+      200,
+      "{\"ok\": true, \"service\": \"antigravity\", \"cli_available\": true, \"active_path\": \"agy_cli\", \"output_format\": \"json\", \"conversation_id\": \"\", \"active_asks\": 0, \"max_concurrent_requests\": 8, \"saturated\": false, \"rejected_total\": 14}",
+      0.0
+    ]
+  },
+  {
+    "name": "rapid10x2",
+    "wall": 10.62,
+    "concurrency": 10,
+    "launch_gap": 0.15,
+    "ok200": 0,
+    "busy429": 12,
+    "other": 8,
+    "match": 0,
+    "total": 20,
+    "results": [
+      {
+        "id": "rapid10x2-1",
+        "status": 502,
+        "ok": false,
+        "code": "agent_error",
+        "elapsed": 5.97,
+        "text": "",
+        "error": "Antigravity error: Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 145h52m22s.",
+        "match": false
+      },
+      {
+        "id": "rapid10x2-2",
+        "status": 502,
+        "ok": false,
+        "code": "agent_error",
+        "elapsed": 5.8,
+        "text": "",
+        "error": "Antigravity error: Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 145h52m22s.",
+        "match": false
+      },
+      {
+        "id": "rapid10x2-3",
+        "status": 502,
+        "ok": false,
+        "code": "agent_error",
+        "elapsed": 5.16,
+        "text": "",
+        "error": "Antigravity error: Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 145h52m22s.",
+        "match": false
+      },
+      {
+        "id": "rapid10x2-4",
+        "status": 502,
+        "ok": false,
+        "code": "agent_error",
+        "elapsed": 9.58,
+        "text": "",
+        "error": "Antigravity error: Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 145h52m18s.",
+        "match": false
+      },
+      {
+        "id": "rapid10x2-5",
+        "status": 502,
+        "ok": false,
+        "code": "agent_error",
+        "elapsed": 6.06,
+        "text": "",
+        "error": "Antigravity error: Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 145h52m21s.",
+        "match": false
+      },
+      {
+        "id": "rapid10x2-6",
+        "status": 502,
+        "ok": false,
+        "code": "agent_error",
+        "elapsed": 5.67,
+        "text": "",
+        "error": "Antigravity error: Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 145h52m21s.",
+        "match": false
+      },
+      {
+        "id": "rapid10x2-7",
+        "status": 502,
+        "ok": false,
+        "code": "agent_error",
+        "elapsed": 5.14,
+        "text": "",
+        "error": "Antigravity error: Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 145h52m22s.",
+        "match": false
+      },
+      {
+        "id": "rapid10x2-8",
+        "status": 502,
+        "ok": false,
+        "code": "agent_error",
+        "elapsed": 9.58,
+        "text": "",
+        "error": "Antigravity error: Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 145h52m17s.",
+        "match": false
+      },
+      {
+        "id": "rapid10x2-9",
+        "status": 429,
+        "ok": false,
+        "code": "busy",
+        "elapsed": 0.03,
+        "text": "",
+        "error": "antigravity-service saturated (8/8 active)",
+        "match": false
+      },
+      {
+        "id": "rapid10x2-10",
+        "status": 429,
+        "ok": false,
+        "code": "busy",
+        "elapsed": 0.02,
+        "text": "",
+        "error": "antigravity-service saturated (8/8 active)",
+        "match": false
+      },
+      {
+        "id": "rapid10x2-11",
+        "status": 429,
+        "ok": false,
+        "code": "busy",
+        "elapsed": 0.0,
+        "text": "",
+        "error": "antigravity-service saturated (8/8 active)",
+        "match": false
+      },
+      {
+        "id": "rapid10x2-12",
+        "status": 429,
+        "ok": false,
+        "code": "busy",
+        "elapsed": 0.02,
+        "text": "",
+        "error": "antigravity-service saturated (8/8 active)",
+        "match": false
+      },
+      {
+        "id": "rapid10x2-13",
+        "status": 429,
+        "ok": false,
+        "code": "busy",
+        "elapsed": 0.0,
+        "text": "",
+        "error": "antigravity-service saturated (8/8 active)",
+        "match": false
+      },
+      {
+        "id": "rapid10x2-14",
+        "status": 429,
+        "ok": false,
+        "code": "busy",
+        "elapsed": 0.0,
+        "text": "",
+        "error": "antigravity-service saturated (8/8 active)",
+        "match": false
+      },
+      {
+        "id": "rapid10x2-15",
+        "status": 429,
+        "ok": false,
+        "code": "busy",
+        "elapsed": 0.03,
+        "text": "",
+        "error": "antigravity-service saturated (8/8 active)",
+        "match": false
+      },
+      {
+        "id": "rapid10x2-16",
+        "status": 429,
+        "ok": false,
+        "code": "busy",
+        "elapsed": 0.0,
+        "text": "",
+        "error": "antigravity-service saturated (8/8 active)",
+        "match": false
+      },
+      {
+        "id": "rapid10x2-17",
+        "status": 429,
+        "ok": false,
+        "code": "busy",
+        "elapsed": 0.0,
+        "text": "",
+        "error": "antigravity-service saturated (8/8 active)",
+        "match": false
+      },
+      {
+        "id": "rapid10x2-18",
+        "status": 429,
+        "ok": false,
+        "code": "busy",
+        "elapsed": 0.02,
+        "text": "",
+        "error": "antigravity-service saturated (8/8 active)",
+        "match": false
+      },
+      {
+        "id": "rapid10x2-19",
+        "status": 429,
+        "ok": false,
+        "code": "busy",
+        "elapsed": 0.0,
+        "text": "",
+        "error": "antigravity-service saturated (8/8 active)",
+        "match": false
+      },
+      {
+        "id": "rapid10x2-20",
+        "status": 429,
+        "ok": false,
+        "code": "busy",
+        "elapsed": 0.02,
+        "text": "",
+        "error": "antigravity-service saturated (8/8 active)",
+        "match": false
+      }
+    ],
+    "health": [
+      200,
+      "{\"ok\": true, \"service\": \"antigravity\", \"cli_available\": true, \"active_path\": \"agy_cli\", \"output_format\": \"json\", \"conversation_id\": \"\", \"active_asks\": 0, \"max_concurrent_requests\": 8, \"saturated\": false, \"rejected_total\": 26}",
+      0.02
+    ]
+  },
+  {
+    "name": "burst40",
+    "wall": 10.08,
+    "concurrency": 40,
+    "launch_gap": 0.0,
+    "ok200": 0,
+    "busy429": 32,
+    "other": 8,
+    "match": 0,
+    "total": 40,
+    "results": [
+      {
+        "id": "burst40-1",
+        "status": 429,
+        "ok": false,
+        "code": "busy",
+        "elapsed": 0.02,
+        "text": "",
+        "error": "antigravity-service saturated (8/8 active)",
+        "match": false
+      },
+      {
+        "id": "burst40-2",
+        "status": 502,
+        "ok": false,
+        "code": "agent_error",
+        "elapsed": 5.25,
+        "text": "",
+        "error": "Antigravity error: Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 145h52m10s.",
+        "match": false
+      },
+      {
+        "id": "burst40-3",
+        "status": 502,
+        "ok": false,
+        "code": "agent_error",
+        "elapsed": 5.55,
+        "text": "",
+        "error": "Antigravity error: Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 145h52m10s.",
+        "match": false
+      },
+      {
+        "id": "burst40-4",
+        "status": 502,
+        "ok": false,
+        "code": "agent_error",
+        "elapsed": 5.8,
+        "text": "",
+        "error": "Antigravity error: Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 145h52m9s.",
+        "match": false
+      },
+      {
+        "id": "burst40-5",
+        "status": 502,
+        "ok": false,
+        "code": "agent_error",
+        "elapsed": 5.11,
+        "text": "",
+        "error": "Antigravity error: Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 145h52m10s.",
+        "match": false
+      },
+      {
+        "id": "burst40-6",
+        "status": 502,
+        "ok": false,
+        "code": "agent_error",
+        "elapsed": 9.92,
+        "text": "",
+        "error": "Antigravity error: Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 145h52m5s.",
+        "match": false
+      },
+      {
+        "id": "burst40-7",
+        "status": 502,
+        "ok": false,
+        "code": "agent_error",
+        "elapsed": 10.08,
+        "text": "",
+        "error": "Antigravity error: Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 145h52m6s.",
+        "match": false
+      },
+      {
+        "id": "burst40-8",
+        "status": 502,
+        "ok": false,
+        "code": "agent_error",
+        "elapsed": 5.17,
+        "text": "",
+        "error": "Antigravity error: Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 145h52m10s.",
+        "match": false
+      },
+      {
+        "id": "burst40-9",
+        "status": 502,
+        "ok": false,
+        "code": "agent_error",
+        "elapsed": 5.84,
+        "text": "",
+        "error": "Antigravity error: Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 145h52m9s.",
+        "match": false
+      },
+      {
+        "id": "burst40-10",
+        "status": 429,
+        "ok": false,
+        "code": "busy",
+        "elapsed": 0.02,
+        "text": "",
+        "error": "antigravity-service saturated (8/8 active)",
+        "match": false
+      },
+      {
+        "id": "burst40-11",
+        "status": 429,
+        "ok": false,
+        "code": "busy",
+        "elapsed": 0.02,
+        "text": "",
+        "error": "antigravity-service saturated (8/8 active)",
+        "match": false
+      },
+      {
+        "id": "burst40-12",
+        "status": 429,
+        "ok": false,
+        "code": "busy",
+        "elapsed": 0.02,
+        "text": "",
+        "error": "antigravity-service saturated (8/8 active)",
+        "match": false
+      },
+      {
+        "id": "burst40-13",
+        "status": 429,
+        "ok": false,
+        "code": "busy",
+        "elapsed": 0.02,
+        "text": "",
+        "error": "antigravity-service saturated (8/8 active)",
+        "match": false
+      },
+      {
+        "id": "burst40-14",
+        "status": 429,
+        "ok": false,
+        "code": "busy",
+        "elapsed": 0.0,
+        "text": "",
+        "error": "antigravity-service saturated (8/8 active)",
+        "match": false
+      },
+      {
+        "id": "burst40-15",
+        "status": 429,
+        "ok": false,
+        "code": "busy",
+        "elapsed": 0.0,
+        "text": "",
+        "error": "antigravity-service saturated (8/8 active)",
+        "match": false
+      },
+      {
+        "id": "burst40-16",
+        "status": 429,
+        "ok": false,
+        "code": "busy",
+        "elapsed": 0.0,
+        "text": "",
+        "error": "antigravity-service saturated (8/8 active)",
+        "match": false
+      },
+      {
+        "id": "burst40-17",
+        "status": 429,
+        "ok": false,
+        "code": "busy",
+        "elapsed": 0.0,
+        "text": "",
+        "error": "antigravity-service saturated (8/8 active)",
+        "match": false
+      },
+      {
+        "id": "burst40-18",
+        "status": 429,
+        "ok": false,
+        "code": "busy",
+        "elapsed": 0.0,
+        "text": "",
+        "error": "antigravity-service saturated (8/8 active)",
+        "match": false
+      },
+      {
+        "id": "burst40-19",
+        "status": 429,
+        "ok": false,
+        "code": "busy",
+        "elapsed": 0.02,
+        "text": "",
+        "error": "antigravity-service saturated (8/8 active)",
+        "match": false
+      },
+      {
+        "id": "burst40-20",
+        "status": 429,
+        "ok": false,
+        "code": "busy",
+        "elapsed": 0.02,
+        "text": "",
+        "error": "antigravity-service saturated (8/8 active)",
+        "match": false
+      },
+      {
+        "id": "burst40-21",
+        "status": 429,
+        "ok": false,
+        "code": "busy",
+        "elapsed": 0.02,
+        "text": "",
+        "error": "antigravity-service saturated (8/8 active)",
+        "match": false
+      },
+      {
+        "id": "burst40-22",
+        "status": 429,
+        "ok": false,
+        "code": "busy",
+        "elapsed": 0.02,
+        "text": "",
+        "error": "antigravity-service saturated (8/8 active)",
+        "match": false
+      },
+      {
+        "id": "burst40-23",
+        "status": 429,
+        "ok": false,
+        "code": "busy",
+        "elapsed": 0.02,
+        "text": "",
+        "error": "antigravity-service saturated (8/8 active)",
+        "match": false
+      },
+      {
+        "id": "burst40-24",
+        "status": 429,
+        "ok": false,
+        "code": "busy",
+        "elapsed": 0.02,
+        "text": "",
+        "error": "antigravity-service saturated (8/8 active)",
+        "match": false
+      },
+      {
+        "id": "burst40-25",
+        "status": 429,
+        "ok": false,
+        "code": "busy",
+        "elapsed": 0.02,
+        "text": "",
+        "error": "antigravity-service saturated (8/8 active)",
+        "match": false
+      },
+      {
+        "id": "burst40-26",
+        "status": 429,
+        "ok": false,
+        "code": "busy",
+        "elapsed": 0.02,
+        "text": "",
+        "error": "antigravity-service saturated (8/8 active)",
+        "match": false
+      },
+      {
+        "id": "burst40-27",
+        "status": 429,
+        "ok": false,
+        "code": "busy",
+        "elapsed": 0.02,
+        "text": "",
+        "error": "antigravity-service saturated (8/8 active)",
+        "match": false
+      },
+      {
+        "id": "burst40-28",
+        "status": 429,
+        "ok": false,
+        "code": "busy",
+        "elapsed": 0.02,
+        "text": "",
+        "error": "antigravity-service saturated (8/8 active)",
+        "match": false
+      },
+      {
+        "id": "burst40-29",
+        "status": 429,
+        "ok": false,
+        "code": "busy",
+        "elapsed": 0.02,
+        "text": "",
+        "error": "antigravity-service saturated (8/8 active)",
+        "match": false
+      },
+      {
+        "id": "burst40-30",
+        "status": 429,
+        "ok": false,
+        "code": "busy",
+        "elapsed": 0.02,
+        "text": "",
+        "error": "antigravity-service saturated (8/8 active)",
+        "match": false
+      },
+      {
+        "id": "burst40-31",
+        "status": 429,
+        "ok": false,
+        "code": "busy",
+        "elapsed": 0.02,
+        "text": "",
+        "error": "antigravity-service saturated (8/8 active)",
+        "match": false
+      },
+      {
+        "id": "burst40-32",
+        "status": 429,
+        "ok": false,
+        "code": "busy",
+        "elapsed": 0.02,
+        "text": "",
+        "error": "antigravity-service saturated (8/8 active)",
+        "match": false
+      },
+      {
+        "id": "burst40-33",
+        "status": 429,
+        "ok": false,
+        "code": "busy",
+        "elapsed": 0.0,
+        "text": "",
+        "error": "antigravity-service saturated (8/8 active)",
+        "match": false
+      },
+      {
+        "id": "burst40-34",
+        "status": 429,
+        "ok": false,
+        "code": "busy",
+        "elapsed": 0.0,
+        "text": "",
+        "error": "antigravity-service saturated (8/8 active)",
+        "match": false
+      },
+      {
+        "id": "burst40-35",
+        "status": 429,
+        "ok": false,
+        "code": "busy",
+        "elapsed": 0.0,
+        "text": "",
+        "error": "antigravity-service saturated (8/8 active)",
+        "match": false
+      },
+      {
+        "id": "burst40-36",
+        "status": 429,
+        "ok": false,
+        "code": "busy",
+        "elapsed": 0.0,
+        "text": "",
+        "error": "antigravity-service saturated (8/8 active)",
+        "match": false
+      },
+      {
+        "id": "burst40-37",
+        "status": 429,
+        "ok": false,
+        "code": "busy",
+        "elapsed": 0.0,
+        "text": "",
+        "error": "antigravity-service saturated (8/8 active)",
+        "match": false
+      },
+      {
+        "id": "burst40-38",
+        "status": 429,
+        "ok": false,
+        "code": "busy",
+        "elapsed": 0.02,
+        "text": "",
+        "error": "antigravity-service saturated (8/8 active)",
+        "match": false
+      },
+      {
+        "id": "burst40-39",
+        "status": 429,
+        "ok": false,
+        "code": "busy",
+        "elapsed": 0.0,
+        "text": "",
+        "error": "antigravity-service saturated (8/8 active)",
+        "match": false
+      },
+      {
+        "id": "burst40-40",
+        "status": 429,
+        "ok": false,
+        "code": "busy",
+        "elapsed": 0.02,
+        "text": "",
+        "error": "antigravity-service saturated (8/8 active)",
+        "match": false
+      }
+    ],
+    "health": [
+      200,
+      "{\"ok\": true, \"service\": \"antigravity\", \"cli_available\": true, \"active_path\": \"agy_cli\", \"output_format\": \"json\", \"conversation_id\": \"\", \"active_asks\": 0, \"max_concurrent_requests\": 8, \"saturated\": false, \"rejected_total\": 58}",
+      0.02
+    ]
+  },
+  {
+    "name": "rapid40",
+    "wall": 10.06,
+    "concurrency": 20,
+    "launch_gap": 0.05,
+    "ok200": 0,
+    "busy429": 32,
+    "other": 8,
+    "match": 0,
+    "total": 40,
+    "results": [
+      {
+        "id": "rapid40-1",
+        "status": 502,
+        "ok": false,
+        "code": "agent_error",
+        "elapsed": 5.56,
+        "text": "",
+        "error": "Antigravity error: Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 145h51m58s.",
+        "match": false
+      },
+      {
+        "id": "rapid40-2",
+        "status": 502,
+        "ok": false,
+        "code": "agent_error",
+        "elapsed": 5.48,
+        "text": "",
+        "error": "Antigravity error: Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 145h51m58s.",
+        "match": false
+      },
+      {
+        "id": "rapid40-3",
+        "status": 502,
+        "ok": false,
+        "code": "agent_error",
+        "elapsed": 7.53,
+        "text": "",
+        "error": "Antigravity error: Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 145h51m57s.",
+        "match": false
+      },
+      {
+        "id": "rapid40-4",
+        "status": 502,
+        "ok": false,
+        "code": "agent_error",
+        "elapsed": 6.08,
+        "text": "",
+        "error": "Antigravity error: Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 145h51m58s.",
+        "match": false
+      },
+      {
+        "id": "rapid40-5",
+        "status": 502,
+        "ok": false,
+        "code": "agent_error",
+        "elapsed": 5.05,
+        "text": "",
+        "error": "Antigravity error: Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 145h51m58s.",
+        "match": false
+      },
+      {
+        "id": "rapid40-6",
+        "status": 502,
+        "ok": false,
+        "code": "agent_error",
+        "elapsed": 5.45,
+        "text": "",
+        "error": "Antigravity error: Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 145h51m57s.",
+        "match": false
+      },
+      {
+        "id": "rapid40-7",
+        "status": 502,
+        "ok": false,
+        "code": "agent_error",
+        "elapsed": 9.73,
+        "text": "",
+        "error": "Antigravity error: Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 145h51m53s.",
+        "match": false
+      },
+      {
+        "id": "rapid40-8",
+        "status": 502,
+        "ok": false,
+        "code": "agent_error",
+        "elapsed": 9.64,
+        "text": "",
+        "error": "Antigravity error: Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 145h51m53s.",
+        "match": false
+      },
+      {
+        "id": "rapid40-9",
+        "status": 429,
+        "ok": false,
+        "code": "busy",
+        "elapsed": 0.0,
+        "text": "",
+        "error": "antigravity-service saturated (8/8 active)",
+        "match": false
+      },
+      {
+        "id": "rapid40-10",
+        "status": 429,
+        "ok": false,
+        "code": "busy",
+        "elapsed": 0.0,
+        "text": "",
+        "error": "antigravity-service saturated (8/8 active)",
+        "match": false
+      },
+      {
+        "id": "rapid40-11",
+        "status": 429,
+        "ok": false,
+        "code": "busy",
+        "elapsed": 0.02,
+        "text": "",
+        "error": "antigravity-service saturated (8/8 active)",
+        "match": false
+      },
+      {
+        "id": "rapid40-12",
+        "status": 429,
+        "ok": false,
+        "code": "busy",
+        "elapsed": 0.0,
+        "text": "",
+        "error": "antigravity-service saturated (8/8 active)",
+        "match": false
+      },
+      {
+        "id": "rapid40-13",
+        "status": 429,
+        "ok": false,
+        "code": "busy",
+        "elapsed": 0.0,
+        "text": "",
+        "error": "antigravity-service saturated (8/8 active)",
+        "match": false
+      },
+      {
+        "id": "rapid40-14",
+        "status": 429,
+        "ok": false,
+        "code": "busy",
+        "elapsed": 0.0,
+        "text": "",
+        "error": "antigravity-service saturated (8/8 active)",
+        "match": false
+      },
+      {
+        "id": "rapid40-15",
+        "status": 429,
+        "ok": false,
+        "code": "busy",
+        "elapsed": 0.03,
+        "text": "",
+        "error": "antigravity-service saturated (8/8 active)",
+        "match": false
+      },
+      {
+        "id": "rapid40-16",
+        "status": 429,
+        "ok": false,
+        "code": "busy",
+        "elapsed": 0.03,
+        "text": "",
+        "error": "antigravity-service saturated (8/8 active)",
+        "match": false
+      },
+      {
+        "id": "rapid40-17",
+        "status": 429,
+        "ok": false,
+        "code": "busy",
+        "elapsed": 0.02,
+        "text": "",
+        "error": "antigravity-service saturated (8/8 active)",
+        "match": false
+      },
+      {
+        "id": "rapid40-18",
+        "status": 429,
+        "ok": false,
+        "code": "busy",
+        "elapsed": 0.0,
+        "text": "",
+        "error": "antigravity-service saturated (8/8 active)",
+        "match": false
+      },
+      {
+        "id": "rapid40-19",
+        "status": 429,
+        "ok": false,
+        "code": "busy",
+        "elapsed": 0.02,
+        "text": "",
+        "error": "antigravity-service saturated (8/8 active)",
+        "match": false
+      },
+      {
+        "id": "rapid40-20",
+        "status": 429,
+        "ok": false,
+        "code": "busy",
+        "elapsed": 0.0,
+        "text": "",
+        "error": "antigravity-service saturated (8/8 active)",
+        "match": false
+      },
+      {
+        "id": "rapid40-21",
+        "status": 429,
+        "ok": false,
+        "code": "busy",
+        "elapsed": 0.0,
+        "text": "",
+        "error": "antigravity-service saturated (8/8 active)",
+        "match": false
+      },
+      {
+        "id": "rapid40-22",
+        "status": 429,
+        "ok": false,
+        "code": "busy",
+        "elapsed": 0.02,
+        "text": "",
+        "error": "antigravity-service saturated (8/8 active)",
+        "match": false
+      },
+      {
+        "id": "rapid40-23",
+        "status": 429,
+        "ok": false,
+        "code": "busy",
+        "elapsed": 0.0,
+        "text": "",
+        "error": "antigravity-service saturated (8/8 active)",
+        "match": false
+      },
+      {
+        "id": "rapid40-24",
+        "status": 429,
+        "ok": false,
+        "code": "busy",
+        "elapsed": 0.02,
+        "text": "",
+        "error": "antigravity-service saturated (8/8 active)",
+        "match": false
+      },
+      {
+        "id": "rapid40-25",
+        "status": 429,
+        "ok": false,
+        "code": "busy",
+        "elapsed": 0.02,
+        "text": "",
+        "error": "antigravity-service saturated (8/8 active)",
+        "match": false
+      },
+      {
+        "id": "rapid40-26",
+        "status": 429,
+        "ok": false,
+        "code": "busy",
+        "elapsed": 0.02,
+        "text": "",
+        "error": "antigravity-service saturated (8/8 active)",
+        "match": false
+      },
+      {
+        "id": "rapid40-27",
+        "status": 429,
+        "ok": false,
+        "code": "busy",
+        "elapsed": 0.02,
+        "text": "",
+        "error": "antigravity-service saturated (8/8 active)",
+        "match": false
+      },
+      {
+        "id": "rapid40-28",
+        "status": 429,
+        "ok": false,
+        "code": "busy",
+        "elapsed": 0.0,
+        "text": "",
+        "error": "antigravity-service saturated (8/8 active)",
+        "match": false
+      },
+      {
+        "id": "rapid40-29",
+        "status": 429,
+        "ok": false,
+        "code": "busy",
+        "elapsed": 0.0,
+        "text": "",
+        "error": "antigravity-service saturated (8/8 active)",
+        "match": false
+      },
+      {
+        "id": "rapid40-30",
+        "status": 429,
+        "ok": false,
+        "code": "busy",
+        "elapsed": 0.02,
+        "text": "",
+        "error": "antigravity-service saturated (8/8 active)",
+        "match": false
+      },
+      {
+        "id": "rapid40-31",
+        "status": 429,
+        "ok": false,
+        "code": "busy",
+        "elapsed": 0.02,
+        "text": "",
+        "error": "antigravity-service saturated (8/8 active)",
+        "match": false
+      },
+      {
+        "id": "rapid40-32",
+        "status": 429,
+        "ok": false,
+        "code": "busy",
+        "elapsed": 0.02,
+        "text": "",
+        "error": "antigravity-service saturated (8/8 active)",
+        "match": false
+      },
+      {
+        "id": "rapid40-33",
+        "status": 429,
+        "ok": false,
+        "code": "busy",
+        "elapsed": 0.02,
+        "text": "",
+        "error": "antigravity-service saturated (8/8 active)",
+        "match": false
+      },
+      {
+        "id": "rapid40-34",
+        "status": 429,
+        "ok": false,
+        "code": "busy",
+        "elapsed": 0.02,
+        "text": "",
+        "error": "antigravity-service saturated (8/8 active)",
+        "match": false
+      },
+      {
+        "id": "rapid40-35",
+        "status": 429,
+        "ok": false,
+        "code": "busy",
+        "elapsed": 0.02,
+        "text": "",
+        "error": "antigravity-service saturated (8/8 active)",
+        "match": false
+      },
+      {
+        "id": "rapid40-36",
+        "status": 429,
+        "ok": false,
+        "code": "busy",
+        "elapsed": 0.0,
+        "text": "",
+        "error": "antigravity-service saturated (8/8 active)",
+        "match": false
+      },
+      {
+        "id": "rapid40-37",
+        "status": 429,
+        "ok": false,
+        "code": "busy",
+        "elapsed": 0.02,
+        "text": "",
+        "error": "antigravity-service saturated (8/8 active)",
+        "match": false
+      },
+      {
+        "id": "rapid40-38",
+        "status": 429,
+        "ok": false,
+        "code": "busy",
+        "elapsed": 0.02,
+        "text": "",
+        "error": "antigravity-service saturated (8/8 active)",
+        "match": false
+      },
+      {
+        "id": "rapid40-39",
+        "status": 429,
+        "ok": false,
+        "code": "busy",
+        "elapsed": 0.0,
+        "text": "",
+        "error": "antigravity-service saturated (8/8 active)",
+        "match": false
+      },
+      {
+        "id": "rapid40-40",
+        "status": 429,
+        "ok": false,
+        "code": "busy",
+        "elapsed": 0.0,
+        "text": "",
+        "error": "antigravity-service saturated (8/8 active)",
+        "match": false
+      }
+    ],
+    "health": [
+      200,
+      "{\"ok\": true, \"service\": \"antigravity\", \"cli_available\": true, \"active_path\": \"agy_cli\", \"output_format\": \"json\", \"conversation_id\": \"\", \"active_asks\": 0, \"max_concurrent_requests\": 8, \"saturated\": false, \"rejected_total\": 90}",
+      0.02
+    ]
+  },
+  {
+    "name": "burst80",
+    "wall": 10.58,
+    "concurrency": 80,
+    "launch_gap": 0.0,
+    "ok200": 0,
+    "busy429": 72,
+    "other": 8,
+    "match": 0,
+    "total": 80,
+    "results": [
+      {
+        "id": "burst80-1",
+        "status": 502,
+        "ok": false,
+        "code": "agent_error",
+        "elapsed": 4.84,
+        "text": "",
+        "error": "Antigravity error: Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 145h51m46s.",
+        "match": false
+      },
+      {
+        "id": "burst80-2",
+        "status": 502,
+        "ok": false,
+        "code": "agent_error",
+        "elapsed": 4.83,
+        "text": "",
+        "error": "Antigravity error: Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 145h51m46s.",
+        "match": false
+      },
+      {
+        "id": "burst80-3",
+        "status": 502,
+        "ok": false,
+        "code": "agent_error",
+        "elapsed": 10.58,
+        "text": "",
+        "error": "Antigravity error: Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 145h51m41s.",
+        "match": false
+      },
+      {
+        "id": "burst80-4",
+        "status": 429,
+        "ok": false,
+        "code": "busy",
+        "elapsed": 0.03,
+        "text": "",
+        "error": "antigravity-service saturated (8/8 active)",
+        "match": false
+      },
+      {
+        "id": "burst80-5",
+        "status": 502,
+        "ok": false,
+        "code": "agent_error",
+        "elapsed": 9.69,
+        "text": "",
+        "error": "Antigravity error: Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 145h51m41s.",
+        "match": false
+      },
+      {
+        "id": "burst80-6",
+        "status": 502,
+        "ok": false,
+        "code": "agent_error",
+        "elapsed": 10.25,
+        "text": "",
+        "error": "Antigravity error: Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 145h51m41s.",
+        "match": false
+      },
+      {
+        "id": "burst80-7",
+        "status": 502,
+        "ok": false,
+        "code": "agent_error",
+        "elapsed": 9.72,
+        "text": "",
+        "error": "Antigravity error: Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 145h51m41s.",
+        "match": false
+      },
+      {
+        "id": "burst80-8",
+        "status": 502,
+        "ok": false,
+        "code": "agent_error",
+        "elapsed": 5.42,
+        "text": "",
+        "error": "Antigravity error: Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 145h51m46s.",
+        "match": false
+      },
+      {
+        "id": "burst80-9",
+        "status": 429,
+        "ok": false,
+        "code": "busy",
+        "elapsed": 0.02,
+        "text": "",
+        "error": "antigravity-service saturated (8/8 active)",
+        "match": false
+      },
+      {
+        "id": "burst80-10",
+        "status": 502,
+        "ok": false,
+        "code": "agent_error",
+        "elapsed": 5.11,
+        "text": "",
+        "error": "Antigravity error: Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 145h51m46s.",
+        "match": false
+      },
+      {
+        "id": "burst80-11",
+        "status": 429,
+        "ok": false,
+        "code": "busy",
+        "elapsed": 0.02,
+        "text": "",
+        "error": "antigravity-service saturated (8/8 active)",
+        "match": false
+      },
+      {
+        "id": "burst80-12",
+        "status": 429,
+        "ok": false,
+        "code": "busy",
+        "elapsed": 0.02,
+        "text": "",
+        "error": "antigravity-service saturated (8/8 active)",
+        "match": false
+      },
+      {
+        "id": "burst80-13",
+        "status": 429,
+        "ok": false,
+        "code": "busy",
+        "elapsed": 0.0,
+        "text": "",
+        "error": "antigravity-service saturated (8/8 active)",
+        "match": false
+      },
+      {
+        "id": "burst80-14",
+        "status": 429,
+        "ok": false,
+        "code": "busy",
+        "elapsed": 0.0,
+        "text": "",
+        "error": "antigravity-service saturated (8/8 active)",
+        "match": false
+      },
+      {
+        "id": "burst80-15",
+        "status": 429,
+        "ok": false,
+        "code": "busy",
+        "elapsed": 0.0,
+        "text": "",
+        "error": "antigravity-service saturated (8/8 active)",
+        "match": false
+      },
+      {
+        "id": "burst80-16",
+        "status": 429,
+        "ok": false,
+        "code": "busy",
+        "elapsed": 0.0,
+        "text": "",
+        "error": "antigravity-service saturated (8/8 active)",
+        "match": false
+      },
+      {
+        "id": "burst80-17",
+        "status": 429,
+        "ok": false,
+        "code": "busy",
+        "elapsed": 0.0,
+        "text": "",
+        "error": "antigravity-service saturated (8/8 active)",
+        "match": false
+      },
+      {
+        "id": "burst80-18",
+        "status": 429,
+        "ok": false,
+        "code": "busy",
+        "elapsed": 0.0,
+        "text": "",
+        "error": "antigravity-service saturated (8/8 active)",
+        "match": false
+      },
+      {
+        "id": "burst80-19",
+        "status": 429,
+        "ok": false,
+        "code": "busy",
+        "elapsed": 0.02,
+        "text": "",
+        "error": "antigravity-service saturated (8/8 active)",
+        "match": false
+      },
+      {
+        "id": "burst80-20",
+        "status": 429,
+        "ok": false,
+        "code": "busy",
+        "elapsed": 0.0,
+        "text": "",
+        "error": "antigravity-service saturated (8/8 active)",
+        "match": false
+      },
+      {
+        "id": "burst80-21",
+        "status": 429,
+        "ok": false,
+        "code": "busy",
+        "elapsed": 0.0,
+        "text": "",
+        "error": "antigravity-service saturated (8/8 active)",
+        "match": false
+      },
+      {
+        "id": "burst80-22",
+        "status": 429,
+        "ok": false,
+        "code": "busy",
+        "elapsed": 0.02,
+        "text": "",
+        "error": "antigravity-service saturated (8/8 active)",
+        "match": false
+      },
+      {
+        "id": "burst80-23",
+        "status": 429,
+        "ok": false,
+        "code": "busy",
+        "elapsed": 0.02,
+        "text": "",
+        "error": "antigravity-service saturated (8/8 active)",
+        "match": false
+      },
+      {
+        "id": "burst80-24",
+        "status": 429,
+        "ok": false,
+        "code": "busy",
+        "elapsed": 0.02,
+        "text": "",
+        "error": "antigravity-service saturated (8/8 active)",
+        "match": false
+      },
+      {
+        "id": "burst80-25",
+        "status": 429,
+        "ok": false,
+        "code": "busy",
+        "elapsed": 0.02,
+        "text": "",
+        "error": "antigravity-service saturated (8/8 active)",
+        "match": false
+      },
+      {
+        "id": "burst80-26",
+        "status": 429,
+        "ok": false,
+        "code": "busy",
+        "elapsed": 0.02,
+        "text": "",
+        "error": "antigravity-service saturated (8/8 active)",
+        "match": false
+      },
+      {
+        "id": "burst80-27",
+        "status": 429,
+        "ok": false,
+        "code": "busy",
+        "elapsed": 0.02,
+        "text": "",
+        "error": "antigravity-service saturated (8/8 active)",
+        "match": false
+      },
+      {
+        "id": "burst80-28",
+        "status": 429,
+        "ok": false,
+        "code": "busy",
+        "elapsed": 0.02,
+        "text": "",
+        "error": "antigravity-service saturated (8/8 active)",
+        "match": false
+      },
+      {
+        "id": "burst80-29",
+        "status": 429,
+        "ok": false,
+        "code": "busy",
+        "elapsed": 0.02,
+        "text": "",
+        "error": "antigravity-service saturated (8/8 active)",
+        "match": false
+      },
+      {
+        "id": "burst80-30",
+        "status": 429,
+        "ok": false,
+        "code": "busy",
+        "elapsed": 0.06,
+        "text": "",
+        "error": "antigravity-service saturated (8/8 active)",
+        "match": false
+      },
+      {
+        "id": "burst80-31",
+        "status": 429,
+        "ok": false,
+        "code": "busy",
+        "elapsed": 0.03,
+        "text": "",
+        "error": "antigravity-service saturated (8/8 active)",
+        "match": false
+      },
+      {
+        "id": "burst80-32",
+        "status": 429,
+        "ok": false,
+        "code": "busy",
+        "elapsed": 0.06,
+        "text": "",
+        "error": "antigravity-service saturated (8/8 active)",
+        "match": false
+      },
+      {
+        "id": "burst80-33",
+        "status": 429,
+        "ok": false,
+        "code": "busy",
+        "elapsed": 0.03,
+        "text": "",
+        "error": "antigravity-service saturated (8/8 active)",
+        "match": false
+      },
+      {
+        "id": "burst80-34",
+        "status": 429,
+        "ok": false,
+        "code": "busy",
+        "elapsed": 0.03,
+        "text": "",
+        "error": "antigravity-service saturated (8/8 active)",
+        "match": false
+      },
+      {
+        "id": "burst80-35",
+        "status": 429,
+        "ok": false,
+        "code": "busy",
+        "elapsed": 0.03,
+        "text": "",
+        "error": "antigravity-service saturated (8/8 active)",
+        "match": false
+      },
+      {
+        "id": "burst80-36",
+        "status": 429,
+        "ok": false,
+        "code": "busy",
+        "elapsed": 0.03,
+        "text": "",
+        "error": "antigravity-service saturated (8/8 active)",
+        "match": false
+      },
+      {
+        "id": "burst80-37",
+        "status": 429,
+        "ok": false,
+        "code": "busy",
+        "elapsed": 0.03,
+        "text": "",
+        "error": "antigravity-service saturated (8/8 active)",
+        "match": false
+      },
+      {
+        "id": "burst80-38",
+        "status": 429,
+        "ok": false,
+        "code": "busy",
+        "elapsed": 0.03,
+        "text": "",
+        "error": "antigravity-service saturated (8/8 active)",
+        "match": false
+      },
+      {
+        "id": "burst80-39",
+        "status": 429,
+        "ok": false,
+        "code": "busy",
+        "elapsed": 0.05,
+        "text": "",
+        "error": "antigravity-service saturated (8/8 active)",
+        "match": false
+      },
+      {
+        "id": "burst80-40",
+        "status": 429,
+        "ok": false,
+        "code": "busy",
+        "elapsed": 0.05,
+        "text": "",
+        "error": "antigravity-service saturated (8/8 active)",
+        "match": false
+      },
+      {
+        "id": "burst80-41",
+        "status": 429,
+        "ok": false,
+        "code": "busy",
+        "elapsed": 0.05,
+        "text": "",
+        "error": "antigravity-service saturated (8/8 active)",
+        "match": false
+      },
+      {
+        "id": "burst80-42",
+        "status": 429,
+        "ok": false,
+        "code": "busy",
+        "elapsed": 0.05,
+        "text": "",
+        "error": "antigravity-service saturated (8/8 active)",
+        "match": false
+      },
+      {
+        "id": "burst80-43",
+        "status": 429,
+        "ok": false,
+        "code": "busy",
+        "elapsed": 0.05,
+        "text": "",
+        "error": "antigravity-service saturated (8/8 active)",
+        "match": false
+      },
+      {
+        "id": "burst80-44",
+        "status": 429,
+        "ok": false,
+        "code": "busy",
+        "elapsed": 0.05,
+        "text": "",
+        "error": "antigravity-service saturated (8/8 active)",
+        "match": false
+      },
+      {
+        "id": "burst80-45",
+        "status": 429,
+        "ok": false,
+        "code": "busy",
+        "elapsed": 0.05,
+        "text": "",
+        "error": "antigravity-service saturated (8/8 active)",
+        "match": false
+      },
+      {
+        "id": "burst80-46",
+        "status": 429,
+        "ok": false,
+        "code": "busy",
+        "elapsed": 0.05,
+        "text": "",
+        "error": "antigravity-service saturated (8/8 active)",
+        "match": false
+      },
+      {
+        "id": "burst80-47",
+        "status": 429,
+        "ok": false,
+        "code": "busy",
+        "elapsed": 0.05,
+        "text": "",
+        "error": "antigravity-service saturated (8/8 active)",
+        "match": false
+      },
+      {
+        "id": "burst80-48",
+        "status": 429,
+        "ok": false,
+        "code": "busy",
+        "elapsed": 0.05,
+        "text": "",
+        "error": "antigravity-service saturated (8/8 active)",
+        "match": false
+      },
+      {
+        "id": "burst80-49",
+        "status": 429,
+        "ok": false,
+        "code": "busy",
+        "elapsed": 0.05,
+        "text": "",
+        "error": "antigravity-service saturated (8/8 active)",
+        "match": false
+      },
+      {
+        "id": "burst80-50",
+        "status": 429,
+        "ok": false,
+        "code": "busy",
+        "elapsed": 0.05,
+        "text": "",
+        "error": "antigravity-service saturated (8/8 active)",
+        "match": false
+      },
+      {
+        "id": "burst80-51",
+        "status": 429,
+        "ok": false,
+        "code": "busy",
+        "elapsed": 0.05,
+        "text": "",
+        "error": "antigravity-service saturated (8/8 active)",
+        "match": false
+      },
+      {
+        "id": "burst80-52",
+        "status": 429,
+        "ok": false,
+        "code": "busy",
+        "elapsed": 0.05,
+        "text": "",
+        "error": "antigravity-service saturated (8/8 active)",
+        "match": false
+      },
+      {
+        "id": "burst80-53",
+        "status": 429,
+        "ok": false,
+        "code": "busy",
+        "elapsed": 0.05,
+        "text": "",
+        "error": "antigravity-service saturated (8/8 active)",
+        "match": false
+      },
+      {
+        "id": "burst80-54",
+        "status": 429,
+        "ok": false,
+        "code": "busy",
+        "elapsed": 0.05,
+        "text": "",
+        "error": "antigravity-service saturated (8/8 active)",
+        "match": false
+      },
+      {
+        "id": "burst80-55",
+        "status": 429,
+        "ok": false,
+        "code": "busy",
+        "elapsed": 0.05,
+        "text": "",
+        "error": "antigravity-service saturated (8/8 active)",
+        "match": false
+      },
+      {
+        "id": "burst80-56",
+        "status": 429,
+        "ok": false,
+        "code": "busy",
+        "elapsed": 0.05,
+        "text": "",
+        "error": "antigravity-service saturated (8/8 active)",
+        "match": false
+      },
+      {
+        "id": "burst80-57",
+        "status": 429,
+        "ok": false,
+        "code": "busy",
+        "elapsed": 0.05,
+        "text": "",
+        "error": "antigravity-service saturated (8/8 active)",
+        "match": false
+      },
+      {
+        "id": "burst80-58",
+        "status": 429,
+        "ok": false,
+        "code": "busy",
+        "elapsed": 0.05,
+        "text": "",
+        "error": "antigravity-service saturated (8/8 active)",
+        "match": false
+      },
+      {
+        "id": "burst80-59",
+        "status": 429,
+        "ok": false,
+        "code": "busy",
+        "elapsed": 0.05,
+        "text": "",
+        "error": "antigravity-service saturated (8/8 active)",
+        "match": false
+      },
+      {
+        "id": "burst80-60",
+        "status": 429,
+        "ok": false,
+        "code": "busy",
+        "elapsed": 0.05,
+        "text": "",
+        "error": "antigravity-service saturated (8/8 active)",
+        "match": false
+      },
+      {
+        "id": "burst80-61",
+        "status": 429,
+        "ok": false,
+        "code": "busy",
+        "elapsed": 0.05,
+        "text": "",
+        "error": "antigravity-service saturated (8/8 active)",
+        "match": false
+      },
+      {
+        "id": "burst80-62",
+        "status": 429,
+        "ok": false,
+        "code": "busy",
+        "elapsed": 0.05,
+        "text": "",
+        "error": "antigravity-service saturated (8/8 active)",
+        "match": false
+      },
+      {
+        "id": "burst80-63",
+        "status": 429,
+        "ok": false,
+        "code": "busy",
+        "elapsed": 0.05,
+        "text": "",
+        "error": "antigravity-service saturated (8/8 active)",
+        "match": false
+      },
+      {
+        "id": "burst80-64",
+        "status": 429,
+        "ok": false,
+        "code": "busy",
+        "elapsed": 0.05,
+        "text": "",
+        "error": "antigravity-service saturated (8/8 active)",
+        "match": false
+      },
+      {
+        "id": "burst80-65",
+        "status": 429,
+        "ok": false,
+        "code": "busy",
+        "elapsed": 0.05,
+        "text": "",
+        "error": "antigravity-service saturated (8/8 active)",
+        "match": false
+      },
+      {
+        "id": "burst80-66",
+        "status": 429,
+        "ok": false,
+        "code": "busy",
+        "elapsed": 0.03,
+        "text": "",
+        "error": "antigravity-service saturated (8/8 active)",
+        "match": false
+      },
+      {
+        "id": "burst80-67",
+        "status": 429,
+        "ok": false,
+        "code": "busy",
+        "elapsed": 0.03,
+        "text": "",
+        "error": "antigravity-service saturated (8/8 active)",
+        "match": false
+      },
+      {
+        "id": "burst80-68",
+        "status": 429,
+        "ok": false,
+        "code": "busy",
+        "elapsed": 0.03,
+        "text": "",
+        "error": "antigravity-service saturated (8/8 active)",
+        "match": false
+      },
+      {
+        "id": "burst80-69",
+        "status": 429,
+        "ok": false,
+        "code": "busy",
+        "elapsed": 0.03,
+        "text": "",
+        "error": "antigravity-service saturated (8/8 active)",
+        "match": false
+      },
+      {
+        "id": "burst80-70",
+        "status": 429,
+        "ok": false,
+        "code": "busy",
+        "elapsed": 0.03,
+        "text": "",
+        "error": "antigravity-service saturated (8/8 active)",
+        "match": false
+      },
+      {
+        "id": "burst80-71",
+        "status": 429,
+        "ok": false,
+        "code": "busy",
+        "elapsed": 0.03,
+        "text": "",
+        "error": "antigravity-service saturated (8/8 active)",
+        "match": false
+      },
+      {
+        "id": "burst80-72",
+        "status": 429,
+        "ok": false,
+        "code": "busy",
+        "elapsed": 0.03,
+        "text": "",
+        "error": "antigravity-service saturated (8/8 active)",
+        "match": false
+      },
+      {
+        "id": "burst80-73",
+        "status": 429,
+        "ok": false,
+        "code": "busy",
+        "elapsed": 0.03,
+        "text": "",
+        "error": "antigravity-service saturated (8/8 active)",
+        "match": false
+      },
+      {
+        "id": "burst80-74",
+        "status": 429,
+        "ok": false,
+        "code": "busy",
+        "elapsed": 0.03,
+        "text": "",
+        "error": "antigravity-service saturated (8/8 active)",
+        "match": false
+      },
+      {
+        "id": "burst80-75",
+        "status": 429,
+        "ok": false,
+        "code": "busy",
+        "elapsed": 0.03,
+        "text": "",
+        "error": "antigravity-service saturated (8/8 active)",
+        "match": false
+      },
+      {
+        "id": "burst80-76",
+        "status": 429,
+        "ok": false,
+        "code": "busy",
+        "elapsed": 0.03,
+        "text": "",
+        "error": "antigravity-service saturated (8/8 active)",
+        "match": false
+      },
+      {
+        "id": "burst80-77",
+        "status": 429,
+        "ok": false,
+        "code": "busy",
+        "elapsed": 0.03,
+        "text": "",
+        "error": "antigravity-service saturated (8/8 active)",
+        "match": false
+      },
+      {
+        "id": "burst80-78",
+        "status": 429,
+        "ok": false,
+        "code": "busy",
+        "elapsed": 0.03,
+        "text": "",
+        "error": "antigravity-service saturated (8/8 active)",
+        "match": false
+      },
+      {
+        "id": "burst80-79",
+        "status": 429,
+        "ok": false,
+        "code": "busy",
+        "elapsed": 0.03,
+        "text": "",
+        "error": "antigravity-service saturated (8/8 active)",
+        "match": false
+      },
+      {
+        "id": "burst80-80",
+        "status": 429,
+        "ok": false,
+        "code": "busy",
+        "elapsed": 0.03,
+        "text": "",
+        "error": "antigravity-service saturated (8/8 active)",
+        "match": false
+      }
+    ],
+    "health": [
+      200,
+      "{\"ok\": true, \"service\": \"antigravity\", \"cli_available\": true, \"active_path\": \"agy_cli\", \"output_format\": \"json\", \"conversation_id\": \"\", \"active_asks\": 0, \"max_concurrent_requests\": 8, \"saturated\": false, \"rejected_total\": 162}",
+      0.0
+    ]
+  }
+]

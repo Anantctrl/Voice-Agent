@@ -521,7 +521,7 @@ async def run_text(
             async for tok in llm.stream_response(user_text):
                 parts.append(tok)
             text_metrics.count("turn_committed")
-            text_metrics.sample("ttfa_ms", (time.perf_counter() - t0) * 1000.0)
+            text_metrics.sample("turn_duration_ms", (time.perf_counter() - t0) * 1000.0)
             spoken = "".join(parts).strip()
             if spoken:
                 print(f"{GREEN}assistant:{RESET} {spoken}")

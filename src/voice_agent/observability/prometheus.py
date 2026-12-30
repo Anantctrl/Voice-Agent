@@ -140,6 +140,8 @@ def render_voice_agent_metrics(
                 lines.append(f'{mname}{{quantile="0.5"}} {float(dist["p50"]):.4f}')
             if dist.get("p95") is not None:
                 lines.append(f'{mname}{{quantile="0.95"}} {float(dist["p95"]):.4f}')
+            if dist.get("sum") is not None:
+                lines.append(f"{mname}_sum {float(dist['sum']):.4f}")
             lines.append(f"{mname}_count {int(dist.get('n', 0))}")
             if dist.get("last") is not None:
                 lines.extend([

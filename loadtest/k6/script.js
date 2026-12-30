@@ -8,7 +8,7 @@ const EXPECT_UNAVAILABLE = ["1", "true", "yes", "on"].includes(
   (__ENV.EXPECT_UNAVAILABLE || "0").toLowerCase(),
 );
 const EXPECT_BUSY = ["1", "true", "yes", "on"].includes(
-  (__ENV.EXPECT_BUSY || "1").toLowerCase(),
+  (__ENV.EXPECT_BUSY || "0").toLowerCase(),
 );
 const VUS = Number(__ENV.VUS || 5);
 const DURATION = __ENV.DURATION || "30s";
@@ -16,6 +16,8 @@ const DURATION = __ENV.DURATION || "30s";
 const healthDurationMs = new Trend("health_duration_ms", true);
 const askDurationMs = new Trend("ask_duration_ms", true);
 const askOkRate = new Rate("ask_ok_rate");
+const ask200Rate = new Rate("ask_200_rate");
+const ask429Rate = new Rate("ask_429_rate");
 
 export const options = {
   vus: VUS,
@@ -23,7 +25,7 @@ export const options = {
   thresholds: {
     health_duration_ms: ["p(95)<250"],
     ask_ok_rate: ["rate>0.95"],
-    ...(EXPECT_UNAVAILABLE ? {} : { http_req_failed: ["rate<0.05"] }),
+    ...(EXPECT_UNAVAILABLE || EXPECT_BUSY ? {} : { http_req_failed: ["rate<0.05"], ask_200_rate: ["rate>0.95"] }),
   },
 };
 
@@ -64,6 +66,8 @@ export default function () {
   askDurationMs.add(a.timings.duration);
   const askOk = expectedCodes.includes(a.status);
   askOkRate.add(askOk);
+  ask200Rate.add(a.status === 200);
+  ask429Rate.add(a.status === 429);
   check(a, {
     "ask status accepted": () => askOk,
   });

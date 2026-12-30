@@ -29,6 +29,7 @@ from voice_agent.providers.agents.base import AgentUnavailableError
 
 TOKEN_HEADER = "x-bridge-token"
 MAX_BODY_BYTES = 2 * 1024 * 1024
+_KNOWN_ENDPOINTS = frozenset({"health", "metrics", "ask", "reset"})
 
 
 def _normalize_output_format(value: Any, default: OutputFormat) -> OutputFormat:
@@ -254,7 +255,8 @@ class AntigravityServiceServer:
                 await self._send_json(writer, 400, "Bad Request", {"ok": False, "error": "bad request"})
                 return
             method, path, headers, body = req
-            endpoint = path.lstrip("/") or "root"
+            raw_ep = path.lstrip("/")
+            endpoint = raw_ep if raw_ep in _KNOWN_ENDPOINTS else "other"
 
             if method == "GET" and path == "/metrics":
                 status_code = 200

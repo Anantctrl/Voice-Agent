@@ -21,7 +21,7 @@ BRIDGE_TOKEN = os.environ.get("ANTIGRAVITY_SERVICE_TOKEN", "").strip()
 EXPECT_UNAVAILABLE = os.environ.get("EXPECT_UNAVAILABLE", "0").strip().lower() in {
     "1", "true", "yes", "on",
 }
-EXPECT_BUSY = os.environ.get("EXPECT_BUSY", "1").strip().lower() in {
+EXPECT_BUSY = os.environ.get("EXPECT_BUSY", "0").strip().lower() in {
     "1", "true", "yes", "on",
 }
 VOICE_METRICS_URL = os.environ.get("VOICE_AGENT_METRICS_URL", "").strip().rstrip("/")

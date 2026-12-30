@@ -99,8 +99,9 @@ services:
         condition: service_healthy
     environment:
       ANTIGRAVITY_SERVICE_TOKEN: "${AGENT_ANTIGRAVITY_SERVICE_TOKEN:-}"
-      EXPECT_UNAVAILABLE: "${EXPECT_UNAVAILABLE:-1}"
-      VOICE_AGENT_METRICS_URL: "http://voice-agent:9108"
+      EXPECT_UNAVAILABLE: "${EXPECT_UNAVAILABLE:-0}"
+      EXPECT_BUSY: "${EXPECT_BUSY:-0}"
+      VOICE_AGENT_METRICS_URL: "${VOICE_AGENT_METRICS_URL:-}"
     ports:
       - "127.0.0.1:8089:8089"
     volumes:
@@ -119,7 +120,8 @@ services:
     environment:
       BASE_URL: "http://antigravity-service:8780"
       BRIDGE_TOKEN: "${AGENT_ANTIGRAVITY_SERVICE_TOKEN:-}"
-      EXPECT_UNAVAILABLE: "${EXPECT_UNAVAILABLE:-1}"
+      EXPECT_UNAVAILABLE: "${EXPECT_UNAVAILABLE:-0}"
+      EXPECT_BUSY: "${EXPECT_BUSY:-0}"
       VUS: "${K6_VUS:-5}"
       DURATION: "${K6_DURATION:-30s}"
     volumes:

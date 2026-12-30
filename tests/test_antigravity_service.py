@@ -191,6 +191,11 @@ async def test_antigravity_service_backpressure_conv_isolation_and_timeout(monke
         assert busy_code == 429 and busy_body["code"] == "busy"
         assert "antigravity_rejected_total 1" in srv.render_metrics()
 
+        # Remote adapter maps HTTP 429 -> AgentUnavailableError so Groq fallback triggers.
+        remote = AntigravityAdapter(service_url=base)
+        with pytest.raises(AgentUnavailableError, match="saturated"):
+            await remote.ask("burst via adapter")
+
         gate.set()
         hold_code, _ = await hold_task
         assert hold_code == 200

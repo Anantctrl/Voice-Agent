@@ -663,18 +663,19 @@ class AgentBridgeLLM:
             raw_reply = await asyncio.shield(job)
         except asyncio.CancelledError:
             # Voice barge-in cancels the spoken turn, NOT the running coding agent.
-            # Only explicit cancel_active_request() / aclose() kills the subprocess.
-            if self._active_job is job and not job.done() and not job.cancelling():
+            # Track even if _active_job was replaced concurrently so no task leaks untracked.
+            if not job.done() and not job.cancelling():
                 detached = True
-                self._detached_jobs = [t for t in self._detached_jobs if not t.done()]
-                while len(self._detached_jobs) >= self.max_detached_jobs:
-                    oldest = self._detached_jobs.pop(0)
-                    oldest.cancel()
-                    self._emit_buffer(
-                        f"cancelled oldest detached {agent_name} job "
-                        f"(cap={self.max_detached_jobs})"
-                    )
-                self._detached_jobs.append(job)
+                if job not in self._detached_jobs:
+                    self._detached_jobs = [t for t in self._detached_jobs if not t.done()]
+                    while len(self._detached_jobs) >= self.max_detached_jobs:
+                        oldest = self._detached_jobs.pop(0)
+                        oldest.cancel()
+                        self._emit_buffer(
+                            f"cancelled oldest detached {agent_name} job "
+                            f"(cap={self.max_detached_jobs})"
+                        )
+                    self._detached_jobs.append(job)
                 self._emit_buffer(
                     f"{agent_name} continuing in background after voice barge-in "
                     f"(detached={len(self._detached_jobs)}/{self.max_detached_jobs})"

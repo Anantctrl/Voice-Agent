@@ -1,0 +1,1920 @@
+﻿commit c8a1ef969490a89940eed809c7005fe100705fbb
+Author: Anant <anantgggmm@gmail.com>
+Date:   Wed Dec 30 14:48:45 2026 +0530
+
+    Add Prometheus, Grafana, Locust, k6 and harden antigravity-service
+
+diff --git a/Dockerfile.antigravity b/Dockerfile.antigravity
+index 31a1bc3..623627f 100644
+--- a/Dockerfile.antigravity
++++ b/Dockerfile.antigravity
+@@ -17,7 +17,8 @@ RUN useradd --create-home --shell /bin/bash appuser \
+     && mkdir -p /app/src/voice_agent/providers /workspace /home/appuser/.gemini /home/appuser/.local/bin \
+     && chown -R appuser:appuser /app /workspace /home/appuser
+ 
+-# Copy only the agent adapter + HTTP service (zero audio/VAD/Groq/TTS dependencies in this container).
++# Copy only observability + agent adapter + HTTP service (zero audio/VAD/Groq/TTS dependencies).
++COPY --chown=appuser:appuser src/voice_agent/observability /app/src/voice_agent/observability
+ COPY --chown=appuser:appuser src/voice_agent/providers/__init__.py /app/src/voice_agent/providers/__init__.py
+ COPY --chown=appuser:appuser src/voice_agent/providers/agents /app/src/voice_agent/providers/agents
+ COPY --chown=appuser:appuser src/voice_agent/services /app/src/voice_agent/services
+diff --git a/README.md b/README.md
+index 3be68f1..39bea3b 100644
+--- a/README.md
++++ b/README.md
+@@ -193,6 +193,37 @@ Runs **Voice-Agent** and **Antigravity** in isolated containers over a private C
+ - Permissions & Sandbox: https://antigravity.google/docs/permissions.md ┬╖ https://antigravity.google/docs/sandbox.md
+ - Python SDK: https://github.com/google-antigravity/antigravity-sdk-python
+ 
++## Observability & Load Testing (Prometheus, Grafana, Locust, k6)
++
++### Prometheus & Grafana (live metrics)
++- **`antigravity-service`** exposes `GET /metrics` on `:8780` (`antigravity_cli_available`, `antigravity_in_flight_requests`, `antigravity_requests_total`, `antigravity_request_duration_seconds_*`).
++- **`voice-agent`** exposes `GET /metrics` on `:9108` when `METRICS_ENABLED=1` (enabled automatically in Docker Compose; exports `voice_agent_events_total`, `voice_agent_ttfa_ms`, `voice_agent_buffer_*`, `voice_agent_queue_*`, and `voice_agent_bridge_backend_info`).
++- **Start monitoring:**
++  ```bash
++  docker compose up -d antigravity-service prometheus grafana
++  ```
++  - Prometheus UI: `http://127.0.0.1:9090` (config: `monitoring/prometheus/prometheus.yml`)
++  - Grafana UI: `http://127.0.0.1:3000` (default `admin` / `admin`, override via `GRAFANA_ADMIN_USER` / `GRAFANA_ADMIN_PASSWORD`; auto-loads **Voice-Agent & Antigravity Overview** dashboard from `monitoring/grafana/dashboards/voice-agent.json`).
++
++### Locust (Python load testing)
++```bash
++# Via Docker Compose web UI (http://127.0.0.1:8089):
++docker compose --profile loadtest up locust
++
++# Or locally (pip install -e ".[loadtest]"):
++EXPECT_UNAVAILABLE=1 locust -f loadtest/locustfile.py --host http://127.0.0.1:8780 --headless -u 5 -r 1 -t 20s
++```
++
++### Grafana k6 (JS load testing with thresholds)
++```bash
++# Via Docker Compose (profiles keep load tests off during normal `up`):
++docker compose --profile loadtest run --rm k6
++
++# Override load parameters:
++K6_VUS=10 K6_DURATION=60s EXPECT_UNAVAILABLE=0 docker compose --profile loadtest run --rm k6
++```
++*(Set `EXPECT_UNAVAILABLE=1` when `antigravity-service` was built with `INSTALL_AGY=0` so expected HTTP `503` responses pass checks cleanly.)*
++
+ ## Voice / Text Commands
+ 
+ - **Switch backend:** `"switch to antigravity"`, `"switch to groq"` (or `"default mode"`)
+diff --git a/correction/README.md b/correction/README.md
+new file mode 100644
+index 0000000..84a40af
+--- /dev/null
++++ b/correction/README.md
+@@ -0,0 +1,26 @@
++# correction
++
++Problems found while testing the Dockerized Voice-Agent stack (Dec 2026).
++
++| # | Name | File |
++|---|---|---|
++| 1 | Unbounded concurrency / no backpressure in `antigravity-service` | `problem-1-unbounded-concurrency.md` |
++
++Note: the 80-concurrent burst is a synthetic overload test (not normal traffic for this
++single-user architecture), but it is a legitimate production-readiness concern for shared,
++exposed, or bursty deployments. See the "Is this realistic in production?" section in
++`problem-1-unbounded-concurrency.md`.
++
++Other observations recorded during the same test run:
++
++- **Conversation-state race / context leak:** the bridge's `default_conversation_id` is
++  overwritten by every successful `/ask`, even when the caller passes
++  `"conversation_id": ""` to start fresh; later requests that omit `conversation_id`
++  silently join that conversation.
++- **Detached background jobs:** in voice mode, barge-in detaches the in-flight
++  `adapter.ask` task (`agent_bridge.py:650-667`) and starts a new one with no cap; only the
++  latest job is tracked by `_active_job`, and all share the adapter's `conversation_id`.
++- **Timeout mismatch:** server returns 502 at ~153s while internal timeout is 120s and
++  `_ask_remote` uses `timeout_s + 5.0`.
++- **No request/error logging** in the bridge; health stays green during `/ask` outages.
++- **Memory growth** after heavy load (~190 MiB ΓåÆ ~444 MiB, partially retained).
+diff --git a/correction/problem-1-unbounded-concurrency.md b/correction/problem-1-unbounded-concurrency.md
+new file mode 100644
+index 0000000..f3a981a
+--- /dev/null
++++ b/correction/problem-1-unbounded-concurrency.md
+@@ -0,0 +1,113 @@
++# Problem 1 ΓÇö Unbounded concurrency / no backpressure in `antigravity-service`
++
++**Severity:** High
++**Component:** `src/voice_agent/services/antigravity_server.py` (container `voice-agent-antigravity`, port 8780)
++
++## Problem
++
++The Antigravity HTTP bridge accepts every incoming connection and runs `agy -p` for each
++`POST /ask` without any concurrency limit, queue, or rate limit:
++
++- `AntigravityServiceServer.start()` creates a plain `asyncio.start_server(...)`
++  (`antigravity_server.py:73-76`); every client connection becomes an independent task.
++- `_handle_client()` builds a new `AntigravityAdapter` and calls `await adapter.ask(prompt)`
++  (`antigravity_server.py:196-204`). There is no `asyncio.Semaphore`, worker pool,
++  queue, or `429`/`503` rejection path.
++- Each `/ask` spawns an `agy` process and blocks up to `ANTIGRAVITY_TIMEOUT_S`
++  (default `120s`, `docker-compose.yml:13`).
++
++## Observed behaviour (Docker stress test, Dec 2026)
++
++Requests: `POST http://127.0.0.1:8780/ask`, unique prompt per request,
++`"conversation_id": ""`, `output_format: "json"`.
++
++| Wave | Concurrency | Result | Wall time | Latency (min / p50 / max) |
++|---|---|---|---|---|
++| burst5  | 5  | 5/5 OK   | 11.25s | 9.3 / 9.6 / 11.2s |
++| burst10 | 10 | 10/10 OK | 14.23s | 7.2 / 8.3 / 14.2s |
++| burst20 | 20 | 20/20 OK | 20.75s | 6.6 / 11.8 / 20.8s |
++| burst40 | 40 | 40/40 OK | 41.14s | 9.9 / 17.8 / 41.1s |
++| burst80 | 80 | **0/80 OK** | 153.11s | all Γëê153s |
++
++Every request in the 80-concurrent burst returned HTTP 502:
++
++```json
++{"ok": false, "code": "agent_error", "error": "Agent command timed out after 120s"}
++```
++
++- Latency degrades continuously with concurrency (median 9.6s ΓåÆ 17.8s from 5 ΓåÆ 40 concurrent).
++- At 80 concurrent, all requests exceed the 120s timeout and fail together ΓÇö a hard cliff.
++- `/health` stayed `200 OK` and the container stayed `healthy` the whole time.
++- A single follow-up request succeeded in 10.01s, so the service does not crash; it just
++  cannot drain work in time.
++- Container memory grew from ~190 MiB idle to ~444 MiB after the waves (~274 MiB after
++  recovery); `agy` child processes did not linger.
++
++## Why this matters in this project
++
++Normal traffic from `voice-agent-core` cannot generate 80 concurrent calls:
++
++- Text mode (what the Docker `voice-agent-core` runs) is strictly sequential
++  (`main.py:509-528`) ΓÇö max 1 in-flight `/ask`.
++- Voice mode allows one active turn (`session.py:766-767`), so normal use is 1; barge-in
++  can detach jobs and exceed 1 (`agent_bridge.py:650-667`) but not realistically 80.
++- However, port `127.0.0.1:8780` is published on the host and `AGENT_ANTIGRAVITY_SERVICE_TOKEN`
++  is empty by default (no auth), so any local process/script can send unbounded parallel
++  requests directly to the bridge ΓÇö which is what the stress test did.
++
++## Is this realistic in production?
++
++**As normal steady-state traffic: no.** The project is single-user and single-core:
++
++- Text mode (the Docker default) is strictly sequential ΓÇö max 1 in-flight `/ask`
++  (`main.py:509-528`).
++- Voice mode allows one active turn at a time (`session.py:766-767`). Barge-in can detach a
++  job and start another (`agent_bridge.py:650-667`), so realistic peak for one user is
++  roughly 2ΓÇô3, not 80.
++- Each `voice-agent-core` has its own bridge URL and adapter; there is no fan-out,
++  scheduler, or background job system calling `/ask`.
++
++The 80-burst was a synthetic stress test sent directly to the published port, bypassing
++`voice-agent-core`. It tests beyond the design envelope, not average traffic.
++
++**As an overload/failure scenario: yes, it is possible in production**, and a
++production-ready system should handle it gracefully rather than fail as a whole:
++
++1. **Misbehaving/local clients:** `127.0.0.1:8780` is published and unauthenticated by
++   default (`AGENT_ANTIGRAVITY_SERVICE_TOKEN` empty). Any local script, plugin, or leftover
++   process can hit it directly.
++2. **Multi-client/fan-out deployments:** if several `voice-agent-core` instances or an API
++   gateway share one `antigravity-service`, concurrency scales with clients and 40ΓÇô80
++   concurrent is reachable.
++3. **Retry storms / bursts:** clients with timeouts shorter than the server's ~153s error
++   path retry while the original request is still running, multiplying in-flight work;
++   startup bursts after downtime do the same.
++4. **Upstream quota:** each request spawns an `agy` call to Google's backend; even 40
++   concurrent could hit upstream rate limits before the 120s local timeout.
++
++**What production-readiness would require** (and what the stress test showed is missing):
++bounded concurrency (a semaphore/worker pool sized to expected users ├ù headroom, e.g.
++8ΓÇô16 for single-user), fast-fail `429`/`503` instead of accepting everything and timing out
++at 120s, health/readiness that reflects saturation, per-request logging and metrics, and
++memory monitoring. The `default_conversation_id` leak found in the same test run is a real
++bug that can occur in normal single-user use and is unrelated to the 80-request load.
++
++## Additional related gaps
++
++- No request/error logging in `antigravity_server.py`: the 80 failures left zero entries in
++  `docker logs voice-agent-antigravity` (only startup lines).
++- `/health` does not reflect `/ask` saturation, so the Docker healthcheck reports healthy
++  while every `/ask` is timing out.
++- The 502s arrive at ~153s (120s CLI timeout + ~33s overhead), so clients with a shorter
++  timeout give up without receiving the server's error body.
++
++## Suggested fix
++
++1. Add a bounded semaphore / worker pool around `adapter.ask(...)` (e.g.
++   `asyncio.Semaphore(max_concurrent_requests)`, default 8ΓÇô16) and return HTTP `429` or `503`
++   with `{"ok": false, "code": "busy", "error": "..."}` when saturated (or queue with a
++   bounded wait).
++2. Log each request's prompt length, duration, status, and error (never log tokens/secrets).
++3. Make `/health` optionally report in-flight count / saturation.
++4. Set `AGENT_ANTIGRAVITY_SERVICE_TOKEN` when the port is reachable by untrusted local
++   processes, and keep the bind to `127.0.0.1`.
+diff --git a/docker-compose.yml b/docker-compose.yml
+index 44dbd0a..90bfd73 100644
+--- a/docker-compose.yml
++++ b/docker-compose.yml
+@@ -13,6 +13,7 @@ services:
+       ANTIGRAVITY_TIMEOUT_S: "${AGENT_TIMEOUT_S:-120}"
+       ANTIGRAVITY_OUTPUT_FORMAT: "${AGENT_ANTIGRAVITY_OUTPUT_FORMAT:-json}"
+       ANTIGRAVITY_SERVICE_TOKEN: "${AGENT_ANTIGRAVITY_SERVICE_TOKEN:-}"
++      ANTIGRAVITY_MAX_CONCURRENT: "${ANTIGRAVITY_MAX_CONCURRENT:-8}"
+     ports:
+       - "127.0.0.1:8780:8780"
+     volumes:
+@@ -42,6 +43,11 @@ services:
+       # Container-to-container replies arrive via HTTP + AckMessageQueue instead of host loopback hook.
+       AGENT_HOOK_ENABLED: "0"
+       AGENT_AUTO_FALLBACK: "${AGENT_AUTO_FALLBACK:-1}"
++      METRICS_ENABLED: "1"
++      METRICS_HOST: "0.0.0.0"
++      METRICS_PORT: "9108"
++    ports:
++      - "127.0.0.1:9108:9108"
+     volumes:
+       - voice_agent_data:/home/appuser/.voice_agent
+     networks:
+@@ -49,6 +55,79 @@ services:
+     stdin_open: true
+     tty: true
+ 
++  prometheus:
++    image: prom/prometheus:v3.2.1
++    container_name: voice-agent-prometheus
++    command:
++      - "--config.file=/etc/prometheus/prometheus.yml"
++      - "--storage.tsdb.path=/prometheus"
++      - "--storage.tsdb.retention.time=7d"
++    ports:
++      - "127.0.0.1:9090:9090"
++    volumes:
++      - ./monitoring/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
++      - prometheus_data:/prometheus
++    networks:
++      - voice-net
++    restart: unless-stopped
++
++  grafana:
++    image: grafana/grafana:11.5.2
++    container_name: voice-agent-grafana
++    depends_on:
++      - prometheus
++    environment:
++      GF_SECURITY_ADMIN_USER: "${GRAFANA_ADMIN_USER:-admin}"
++      GF_SECURITY_ADMIN_PASSWORD: "${GRAFANA_ADMIN_PASSWORD:-admin}"
++      GF_USERS_ALLOW_SIGN_UP: "false"
++    ports:
++      - "127.0.0.1:3000:3000"
++    volumes:
++      - ./monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
++      - ./monitoring/grafana/dashboards:/var/lib/grafana/dashboards:ro
++      - grafana_data:/var/lib/grafana
++    networks:
++      - voice-net
++    restart: unless-stopped
++
++  locust:
++    image: locustio/locust:2.32.10
++    container_name: voice-agent-locust
++    profiles: ["loadtest"]
++    depends_on:
++      antigravity-service:
++        condition: service_healthy
++    environment:
++      ANTIGRAVITY_SERVICE_TOKEN: "${AGENT_ANTIGRAVITY_SERVICE_TOKEN:-}"
++      EXPECT_UNAVAILABLE: "${EXPECT_UNAVAILABLE:-1}"
++      VOICE_AGENT_METRICS_URL: "http://voice-agent:9108"
++    ports:
++      - "127.0.0.1:8089:8089"
++    volumes:
++      - ./loadtest/locustfile.py:/mnt/locust/locustfile.py:ro
++    command: -f /mnt/locust/locustfile.py --host http://antigravity-service:8780
++    networks:
++      - voice-net
++
++  k6:
++    image: grafana/k6:0.57.0
++    container_name: voice-agent-k6
++    profiles: ["loadtest"]
++    depends_on:
++      antigravity-service:
++        condition: service_healthy
++    environment:
++      BASE_URL: "http://antigravity-service:8780"
++      BRIDGE_TOKEN: "${AGENT_ANTIGRAVITY_SERVICE_TOKEN:-}"
++      EXPECT_UNAVAILABLE: "${EXPECT_UNAVAILABLE:-1}"
++      VUS: "${K6_VUS:-5}"
++      DURATION: "${K6_DURATION:-30s}"
++    volumes:
++      - ./loadtest/k6:/scripts:ro
++    command: run /scripts/script.js
++    networks:
++      - voice-net
++
+ networks:
+   voice-net:
+     driver: bridge
+@@ -57,3 +136,5 @@ volumes:
+   antigravity_data:
+   antigravity_workspace:
+   voice_agent_data:
++  prometheus_data:
++  grafana_data:
+diff --git a/loadtest/k6/script.js b/loadtest/k6/script.js
+new file mode 100644
+index 0000000..f56d57f
+--- /dev/null
++++ b/loadtest/k6/script.js
+@@ -0,0 +1,72 @@
++import http from "k6/http";
++import { check, sleep } from "k6";
++import { Rate, Trend } from "k6/metrics";
++
++const BASE_URL = (__ENV.BASE_URL || "http://antigravity-service:8780").replace(/\/$/, "");
++const BRIDGE_TOKEN = (__ENV.BRIDGE_TOKEN || "").trim();
++const EXPECT_UNAVAILABLE = ["1", "true", "yes", "on"].includes(
++  (__ENV.EXPECT_UNAVAILABLE || "0").toLowerCase(),
++);
++const EXPECT_BUSY = ["1", "true", "yes", "on"].includes(
++  (__ENV.EXPECT_BUSY || "1").toLowerCase(),
++);
++const VUS = Number(__ENV.VUS || 5);
++const DURATION = __ENV.DURATION || "30s";
++
++const healthDurationMs = new Trend("health_duration_ms", true);
++const askDurationMs = new Trend("ask_duration_ms", true);
++const askOkRate = new Rate("ask_ok_rate");
++
++export const options = {
++  vus: VUS,
++  duration: DURATION,
++  thresholds: {
++    health_duration_ms: ["p(95)<250"],
++    ask_ok_rate: ["rate>0.95"],
++    ...(EXPECT_UNAVAILABLE ? {} : { http_req_failed: ["rate<0.05"] }),
++  },
++};
++
++function authHeaders() {
++  const headers = { "Content-Type": "application/json" };
++  if (BRIDGE_TOKEN) {
++    headers["X-Bridge-Token"] = BRIDGE_TOKEN;
++  }
++  return headers;
++}
++
++export default function () {
++  // 1. Health check
++  const h = http.get(`${BASE_URL}/health`, { tags: { endpoint: "health" } });
++  healthDurationMs.add(h.timings.duration);
++  check(h, {
++    "health status 200": (r) => r.status === 200,
++    "health ok=true": (r) => r.json("ok") === true,
++  });
++
++  // 2. Prometheus metrics endpoint
++  const m = http.get(`${BASE_URL}/metrics`, { tags: { endpoint: "metrics" } });
++  check(m, {
++    "metrics status 200": (r) => r.status === 200,
++    "metrics has gauge": (r) => r.body.includes("antigravity_cli_available"),
++  });
++
++  // 3. /ask request (accept 503 when EXPECT_UNAVAILABLE=1 and 429 when EXPECT_BUSY=1)
++  const expectedCodes = [200];
++  if (EXPECT_UNAVAILABLE) expectedCodes.push(503);
++  if (EXPECT_BUSY) expectedCodes.push(429);
++  const payload = JSON.stringify({ prompt: "Reply with only: OK", conversation_id: "" });
++  const a = http.post(`${BASE_URL}/ask`, payload, {
++    headers: authHeaders(),
++    tags: { endpoint: "ask" },
++    responseCallback: http.expectedStatuses(...expectedCodes),
++  });
++  askDurationMs.add(a.timings.duration);
++  const askOk = expectedCodes.includes(a.status);
++  askOkRate.add(askOk);
++  check(a, {
++    "ask status accepted": () => askOk,
++  });
++
++  sleep(0.3);
++}
+diff --git a/loadtest/locustfile.py b/loadtest/locustfile.py
+new file mode 100644
+index 0000000..8aafe60
+--- /dev/null
++++ b/loadtest/locustfile.py
+@@ -0,0 +1,102 @@
++"""Locust load tests for antigravity-service (and optional voice-agent /metrics).
++
++Usage:
++  # Local web UI:
++  locust -f loadtest/locustfile.py --host http://127.0.0.1:8780
++
++  # Headless smoke test (accept 503 when INSTALL_AGY=0):
++  EXPECT_UNAVAILABLE=1 locust -f loadtest/locustfile.py --host http://127.0.0.1:8780 \
++      --headless -u 5 -r 1 -t 20s
++
++  # Docker Compose:
++  docker compose --profile loadtest up locust
++"""
++from __future__ import annotations
++
++import os
++
++from locust import HttpUser, between, task
++
++BRIDGE_TOKEN = os.environ.get("ANTIGRAVITY_SERVICE_TOKEN", "").strip()
++EXPECT_UNAVAILABLE = os.environ.get("EXPECT_UNAVAILABLE", "0").strip().lower() in {
++    "1", "true", "yes", "on",
++}
++EXPECT_BUSY = os.environ.get("EXPECT_BUSY", "1").strip().lower() in {
++    "1", "true", "yes", "on",
++}
++VOICE_METRICS_URL = os.environ.get("VOICE_AGENT_METRICS_URL", "").strip().rstrip("/")
++
++
++class AntigravityServiceUser(HttpUser):
++    """Exercises /health, /metrics, /ask, and /reset on antigravity-service."""
++
++    wait_time = between(0.2, 1.0)
++
++    def _auth_headers(self) -> dict[str, str]:
++        headers = {"Content-Type": "application/json"}
++        if BRIDGE_TOKEN:
++            headers["X-Bridge-Token"] = BRIDGE_TOKEN
++        return headers
++
++    @task(5)
++    def health(self) -> None:
++        with self.client.get("/health", name="GET /health", catch_response=True) as resp:
++            if resp.status_code == 200 and resp.json().get("ok") is True:
++                resp.success()
++            else:
++                resp.failure(f"unexpected health status={resp.status_code}")
++
++    @task(2)
++    def metrics(self) -> None:
++        with self.client.get("/metrics", name="GET /metrics", catch_response=True) as resp:
++            if resp.status_code == 200 and "antigravity_cli_available" in resp.text:
++                resp.success()
++            else:
++                resp.failure(f"unexpected metrics status={resp.status_code}")
++
++    @task(2)
++    def ask(self) -> None:
++        payload = {"prompt": "Reply with only: OK", "conversation_id": ""}
++        with self.client.post(
++            "/ask",
++            json=payload,
++            headers=self._auth_headers(),
++            name="POST /ask",
++            catch_response=True,
++        ) as resp:
++            allowed = [200]
++            if EXPECT_UNAVAILABLE:
++                allowed.append(503)
++            if EXPECT_BUSY:
++                allowed.append(429)
++            if resp.status_code in allowed:
++                resp.success()
++            else:
++                resp.failure(f"ask status={resp.status_code} body={resp.text[:120]}")
++
++    @task(1)
++    def reset(self) -> None:
++        with self.client.post(
++            "/reset",
++            json={},
++            headers=self._auth_headers(),
++            name="POST /reset",
++            catch_response=True,
++        ) as resp:
++            if resp.status_code == 200:
++                resp.success()
++            else:
++                resp.failure(f"reset status={resp.status_code}")
++
++
++if VOICE_METRICS_URL:
++
++    class VoiceAgentMetricsUser(HttpUser):
++        """Optional scrape simulation against Voice-Agent's Prometheus exporter."""
++
++        host = VOICE_METRICS_URL
++        wait_time = between(1.0, 2.0)
++
++        @task
++        def scrape_metrics(self) -> None:
++            self.client.get("/metrics", name="GET voice-agent /metrics")
+diff --git a/monitoring/grafana/dashboards/voice-agent.json b/monitoring/grafana/dashboards/voice-agent.json
+new file mode 100644
+index 0000000..b42074e
+--- /dev/null
++++ b/monitoring/grafana/dashboards/voice-agent.json
+@@ -0,0 +1,150 @@
++{
++  "uid": "voice-agent-overview",
++  "title": "Voice-Agent & Antigravity Overview",
++  "tags": ["voice-agent", "antigravity", "prometheus"],
++  "timezone": "browser",
++  "schemaVersion": 39,
++  "version": 1,
++  "refresh": "10s",
++  "time": { "from": "now-15m", "to": "now" },
++  "panels": [
++    {
++      "id": 1,
++      "type": "stat",
++      "title": "Antigravity CLI Available",
++      "gridPos": { "h": 4, "w": 4, "x": 0, "y": 0 },
++      "datasource": { "type": "prometheus", "uid": "prometheus" },
++      "targets": [{ "refId": "A", "expr": "antigravity_cli_available" }],
++      "fieldConfig": {
++        "defaults": {
++          "mappings": [
++            { "type": "value", "options": { "0": { "text": "OFFLINE", "color": "orange" }, "1": { "text": "ONLINE", "color": "green" } } }
++          ]
++        },
++        "overrides": []
++      }
++    },
++    {
++      "id": 2,
++      "type": "stat",
++      "title": "Antigravity Req/s",
++      "gridPos": { "h": 4, "w": 4, "x": 4, "y": 0 },
++      "datasource": { "type": "prometheus", "uid": "prometheus" },
++      "targets": [{ "refId": "A", "expr": "sum(rate(antigravity_requests_total[1m]))" }],
++      "fieldConfig": { "defaults": { "unit": "reqps" }, "overrides": [] }
++    },
++    {
++      "id": 3,
++      "type": "stat",
++      "title": "Antigravity 5xx Error %",
++      "gridPos": { "h": 4, "w": 4, "x": 8, "y": 0 },
++      "datasource": { "type": "prometheus", "uid": "prometheus" },
++      "targets": [
++        {
++          "refId": "A",
++          "expr": "100 * (sum(rate(antigravity_requests_total{status=~\"5..\"}[5m])) / clamp_min(sum(rate(antigravity_requests_total[5m])), 0.001))"
++        }
++      ],
++      "fieldConfig": { "defaults": { "unit": "percent", "decimals": 1 }, "overrides": [] }
++    },
++    {
++      "id": 4,
++      "type": "stat",
++      "title": "Queue Acked (Total)",
++      "gridPos": { "h": 4, "w": 4, "x": 12, "y": 0 },
++      "datasource": { "type": "prometheus", "uid": "prometheus" },
++      "targets": [{ "refId": "A", "expr": "voice_agent_queue_total_acked" }],
++      "fieldConfig": { "defaults": { "color": { "mode": "thresholds" }, "thresholds": { "steps": [{ "color": "green", "value": null }] } }, "overrides": [] }
++    },
++    {
++      "id": 5,
++      "type": "stat",
++      "title": "Queue Dead-Letter",
++      "gridPos": { "h": 4, "w": 4, "x": 16, "y": 0 },
++      "datasource": { "type": "prometheus", "uid": "prometheus" },
++      "targets": [{ "refId": "A", "expr": "voice_agent_queue_dead_letter" }],
++      "fieldConfig": { "defaults": { "thresholds": { "steps": [{ "color": "green", "value": null }, { "color": "red", "value": 1 }] } }, "overrides": [] }
++    },
++    {
++      "id": 6,
++      "type": "stat",
++      "title": "Buffer Pending",
++      "gridPos": { "h": 4, "w": 4, "x": 20, "y": 0 },
++      "datasource": { "type": "prometheus", "uid": "prometheus" },
++      "targets": [{ "refId": "A", "expr": "voice_agent_buffer_pending" }],
++      "fieldConfig": { "defaults": {}, "overrides": [] }
++    },
++    {
++      "id": 7,
++      "type": "timeseries",
++      "title": "Antigravity Request Rate (by Endpoint & Status)",
++      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 4 },
++      "datasource": { "type": "prometheus", "uid": "prometheus" },
++      "targets": [
++        { "refId": "A", "expr": "sum by (endpoint, status) (rate(antigravity_requests_total[1m]))", "legendFormat": "{{endpoint}} {{status}}" }
++      ],
++      "fieldConfig": { "defaults": { "unit": "reqps" }, "overrides": [] }
++    },
++    {
++      "id": 8,
++      "type": "timeseries",
++      "title": "Antigravity Request Latency (p50 / p95 / p99)",
++      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 4 },
++      "datasource": { "type": "prometheus", "uid": "prometheus" },
++      "targets": [
++        { "refId": "A", "expr": "histogram_quantile(0.50, sum by (le) (rate(antigravity_request_duration_seconds_bucket[5m])))", "legendFormat": "p50" },
++        { "refId": "B", "expr": "histogram_quantile(0.95, sum by (le) (rate(antigravity_request_duration_seconds_bucket[5m])))", "legendFormat": "p95" },
++        { "refId": "C", "expr": "histogram_quantile(0.99, sum by (le) (rate(antigravity_request_duration_seconds_bucket[5m])))", "legendFormat": "p99" }
++      ],
++      "fieldConfig": { "defaults": { "unit": "s" }, "overrides": [] }
++    },
++    {
++      "id": 9,
++      "type": "timeseries",
++      "title": "Voice-Agent TTFA Latency (ms)",
++      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 12 },
++      "datasource": { "type": "prometheus", "uid": "prometheus" },
++      "targets": [
++        { "refId": "A", "expr": "voice_agent_ttfa_ms{quantile=\"0.5\"}", "legendFormat": "p50" },
++        { "refId": "B", "expr": "voice_agent_ttfa_ms{quantile=\"0.95\"}", "legendFormat": "p95" },
++        { "refId": "C", "expr": "voice_agent_ttfa_ms_last", "legendFormat": "last" }
++      ],
++      "fieldConfig": { "defaults": { "unit": "ms" }, "overrides": [] }
++    },
++    {
++      "id": 10,
++      "type": "timeseries",
++      "title": "Voice-Agent Events (Committed / Drops / Barge-Ins)",
++      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 12 },
++      "datasource": { "type": "prometheus", "uid": "prometheus" },
++      "targets": [
++        { "refId": "A", "expr": "sum by (event) (rate(voice_agent_events_total[1m]))", "legendFormat": "{{event}}" }
++      ],
++      "fieldConfig": { "defaults": { "unit": "ops" }, "overrides": [] }
++    },
++    {
++      "id": 11,
++      "type": "timeseries",
++      "title": "AckMessageQueue State",
++      "gridPos": { "h": 7, "w": 12, "x": 0, "y": 20 },
++      "datasource": { "type": "prometheus", "uid": "prometheus" },
++      "targets": [
++        { "refId": "A", "expr": "voice_agent_queue_queued", "legendFormat": "queued" },
++        { "refId": "B", "expr": "voice_agent_queue_in_flight", "legendFormat": "in_flight" },
++        { "refId": "C", "expr": "voice_agent_queue_dead_letter", "legendFormat": "dead_letter" }
++      ]
++    },
++    {
++      "id": 12,
++      "type": "timeseries",
++      "title": "ResponseRingBuffer & In-Flight Requests",
++      "gridPos": { "h": 7, "w": 12, "x": 12, "y": 20 },
++      "datasource": { "type": "prometheus", "uid": "prometheus" },
++      "targets": [
++        { "refId": "A", "expr": "voice_agent_buffer_size", "legendFormat": "buffer_size" },
++        { "refId": "B", "expr": "voice_agent_buffer_pending", "legendFormat": "buffer_pending" },
++        { "refId": "C", "expr": "antigravity_in_flight_requests", "legendFormat": "antigravity_in_flight" }
++      ]
++    }
++  ]
++}
+diff --git a/monitoring/grafana/provisioning/dashboards/dashboards.yml b/monitoring/grafana/provisioning/dashboards/dashboards.yml
+new file mode 100644
+index 0000000..653b2c6
+--- /dev/null
++++ b/monitoring/grafana/provisioning/dashboards/dashboards.yml
+@@ -0,0 +1,11 @@
++apiVersion: 1
++
++providers:
++  - name: Voice-Agent Dashboards
++    orgId: 1
++    folder: Voice-Agent
++    type: file
++    disableDeletion: false
++    updateIntervalSeconds: 30
++    options:
++      path: /var/lib/grafana/dashboards
+diff --git a/monitoring/grafana/provisioning/datasources/prometheus.yml b/monitoring/grafana/provisioning/datasources/prometheus.yml
+new file mode 100644
+index 0000000..00f9915
+--- /dev/null
++++ b/monitoring/grafana/provisioning/datasources/prometheus.yml
+@@ -0,0 +1,10 @@
++apiVersion: 1
++
++datasources:
++  - name: Prometheus
++    uid: prometheus
++    type: prometheus
++    access: proxy
++    url: http://prometheus:9090
++    isDefault: true
++    editable: false
+diff --git a/monitoring/prometheus/prometheus.yml b/monitoring/prometheus/prometheus.yml
+new file mode 100644
+index 0000000..6530063
+--- /dev/null
++++ b/monitoring/prometheus/prometheus.yml
+@@ -0,0 +1,18 @@
++global:
++  scrape_interval: 10s
++  evaluation_interval: 10s
++
++scrape_configs:
++  - job_name: "prometheus"
++    static_configs:
++      - targets: ["localhost:9090"]
++
++  - job_name: "antigravity-service"
++    metrics_path: /metrics
++    static_configs:
++      - targets: ["antigravity-service:8780"]
++
++  - job_name: "voice-agent"
++    metrics_path: /metrics
++    static_configs:
++      - targets: ["voice-agent:9108"]
+diff --git a/pyproject.toml b/pyproject.toml
+index dd1e4f3..edc0c0d 100644
+--- a/pyproject.toml
++++ b/pyproject.toml
+@@ -18,6 +18,7 @@ dependencies = [
+ 
+ [project.optional-dependencies]
+ test = ["pytest>=8.0"]
++loadtest = ["locust>=2.32"]
+ dev = [
+     "pytest>=8.0",
+     "pytest-asyncio>=0.23",
+diff --git a/src/voice_agent/config.py b/src/voice_agent/config.py
+index 8d90029..6ae4f23 100644
+--- a/src/voice_agent/config.py
++++ b/src/voice_agent/config.py
+@@ -25,7 +25,10 @@ def _lenient_bool(v) -> bool:
+ class AgentConfig(BaseSettings):
+     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
+ 
+-    @field_validator("aec_enabled", "agent_hook_enabled", "agent_auto_fallback", mode="before")
++    @field_validator(
++        "aec_enabled", "agent_hook_enabled", "agent_auto_fallback", "metrics_enabled",
++        mode="before",
++    )
+     @classmethod
+     def _coerce_bool(cls, v):
+         return _lenient_bool(v)
+@@ -118,6 +121,11 @@ class AgentConfig(BaseSettings):
+     agent_antigravity_service_url: str = ""
+     agent_antigravity_service_token: str = ""
+     gemini_api_key: str = Field(default="", alias="GEMINI_API_KEY")
++
++    # ---- Observability (Prometheus exporter) ----
++    metrics_enabled: bool = False
++    metrics_host: str = "127.0.0.1"
++    metrics_port: int = 9108
+     voice_summary_prompt: str = (
+         "You have a feature of a voice AI agent acting as the spoken interface for "
+         "a coding AI agent ({agent_name}). Do NOT read the whole response verbatim. "
+diff --git a/src/voice_agent/main.py b/src/voice_agent/main.py
+index 1031e61..ffecb86 100644
+--- a/src/voice_agent/main.py
++++ b/src/voice_agent/main.py
+@@ -22,6 +22,11 @@ import time
+ from voice_agent.audio.device import AudioDeviceManager
+ from voice_agent.audio.dsp import pcm16_rms
+ from voice_agent.config import AgentConfig
++from voice_agent.observability.metrics import Metrics
++from voice_agent.observability.prometheus import (
++    MetricsExporterServer,
++    render_voice_agent_metrics,
++)
+ from voice_agent.pipeline.session import VoiceSessionCoordinator
+ from voice_agent.providers.agent_bridge import (
+     AgentBackend,
+@@ -292,6 +297,21 @@ async def run_live(cfg: AgentConfig, debug: bool = False,
+             endpoint_path=cfg.agent_hook_endpoint_path or None,
+         )
+ 
++    metrics_server: MetricsExporterServer | None = None
++    live_started = time.monotonic()
++    if cfg.metrics_enabled:
++        metrics_server = MetricsExporterServer(
++            lambda: render_voice_agent_metrics(
++                metrics=session.metrics,
++                buffer_stats_fn=llm.response_buffer.stats,
++                queue_stats_fn=llm.message_queue.stats,
++                backend_fn=lambda: llm.backend,
++                start_time=live_started,
++            ),
++            host=cfg.metrics_host,
++            port=cfg.metrics_port,
++        )
++
+     stop_event = asyncio.Event()
+ 
+     async def _run_queue_worker() -> None:
+@@ -325,6 +345,9 @@ async def run_live(cfg: AgentConfig, debug: bool = False,
+ 
+     queue_task: asyncio.Task[None] | None = None
+     try:
++        if metrics_server is not None:
++            metrics_url = await metrics_server.start()
++            print(f"{DIM} [metrics] Prometheus exporter listening at {metrics_url}{RESET}")
+         if hook_receiver is not None:
+             hook_url = await hook_receiver.start()
+             llm.hook_listening_url = hook_url
+@@ -346,6 +369,9 @@ async def run_live(cfg: AgentConfig, debug: bool = False,
+         if hook_receiver is not None:
+             with contextlib.suppress(Exception):
+                 await asyncio.wait_for(hook_receiver.stop(), 2.0)
++        if metrics_server is not None:
++            with contextlib.suppress(Exception):
++                await asyncio.wait_for(metrics_server.stop(), 2.0)
+         try:
+             await asyncio.wait_for(session.stop(), 3.0)
+         except Exception as e:
+@@ -455,9 +481,27 @@ async def run_text(
+             port=cfg.agent_hook_port,
+             endpoint_path=cfg.agent_hook_endpoint_path or None,
+         )
++    text_metrics = Metrics()
++    text_started = time.monotonic()
++    metrics_server: MetricsExporterServer | None = None
++    if cfg.metrics_enabled:
++        metrics_server = MetricsExporterServer(
++            lambda: render_voice_agent_metrics(
++                metrics=text_metrics,
++                buffer_stats_fn=llm.response_buffer.stats,
++                queue_stats_fn=llm.message_queue.stats,
++                backend_fn=lambda: llm.backend,
++                start_time=text_started,
++            ),
++            host=cfg.metrics_host,
++            port=cfg.metrics_port,
++        )
+     print(f"{CYAN}Text mode ready (no mic required; Groq answers automatically if Antigravity is off). Type 'quit' to exit.{RESET}")
+     queue_task = asyncio.create_task(_run_text_queue_worker(), name="text-message-queue-worker")
+     try:
++        if metrics_server is not None:
++            metrics_url = await metrics_server.start()
++            print(f"{DIM} [metrics] Prometheus exporter listening at {metrics_url}{RESET}")
+         if hook_receiver is not None:
+             hook_url = await hook_receiver.start()
+             llm.hook_listening_url = hook_url
+@@ -472,9 +516,12 @@ async def run_text(
+                 continue
+             if user_text.lower() in {"exit", "quit", ":q"}:
+                 break
++            t0 = time.perf_counter()
+             parts: list[str] = []
+             async for tok in llm.stream_response(user_text):
+                 parts.append(tok)
++            text_metrics.count("turn_committed")
++            text_metrics.sample("ttfa_ms", (time.perf_counter() - t0) * 1000.0)
+             spoken = "".join(parts).strip()
+             if spoken:
+                 print(f"{GREEN}assistant:{RESET} {spoken}")
+@@ -488,6 +535,9 @@ async def run_text(
+         if hook_receiver is not None:
+             with contextlib.suppress(Exception):
+                 await asyncio.wait_for(hook_receiver.stop(), 2.0)
++        if metrics_server is not None:
++            with contextlib.suppress(Exception):
++                await asyncio.wait_for(metrics_server.stop(), 2.0)
+         with contextlib.suppress(Exception):
+             await llm.aclose()
+     return 0
+diff --git a/src/voice_agent/observability/__init__.py b/src/voice_agent/observability/__init__.py
+index ad65e6d..fae69d8 100644
+--- a/src/voice_agent/observability/__init__.py
++++ b/src/voice_agent/observability/__init__.py
+@@ -1,6 +1,19 @@
+ """Observability: logging setup, metrics registry, turn tracing."""
+ from voice_agent.observability.logging import configure_logging
+ from voice_agent.observability.metrics import Metrics
++from voice_agent.observability.prometheus import (
++    MetricsExporterServer,
++    PrometheusHistogram,
++    render_voice_agent_metrics,
++)
+ from voice_agent.observability.tracing import build_turn_record, new_session_id
+ 
+-__all__ = ["Metrics", "build_turn_record", "configure_logging", "new_session_id"]
++__all__ = [
++    "Metrics",
++    "MetricsExporterServer",
++    "PrometheusHistogram",
++    "build_turn_record",
++    "configure_logging",
++    "new_session_id",
++    "render_voice_agent_metrics",
++]
+diff --git a/src/voice_agent/observability/prometheus.py b/src/voice_agent/observability/prometheus.py
+new file mode 100644
+index 0000000..1cc9b4d
+--- /dev/null
++++ b/src/voice_agent/observability/prometheus.py
+@@ -0,0 +1,271 @@
++"""Zero-dependency Prometheus text-format exporter (exposition v0.0.4).
++
++Reads snapshots from :class:`voice_agent.observability.metrics.Metrics`,
++optional ``ResponseRingBuffer`` and ``AckMessageQueue`` instances, and serves
++``GET /metrics`` + ``GET /health`` over a lightweight ``asyncio`` HTTP server.
++"""
++from __future__ import annotations
++
++import asyncio
++import contextlib
++import re
++import time
++from collections.abc import Callable
++from typing import Any
++
++from voice_agent.observability.metrics import Metrics
++
++PROM_CONTENT_TYPE = "text/plain; version=0.0.4; charset=utf-8"
++_INVALID_METRIC_CHARS = re.compile(r"[^a-zA-Z0-9_:]")
++
++DEFAULT_DURATION_BUCKETS: tuple[float, ...] = (
++    0.005,
++    0.01,
++    0.025,
++    0.05,
++    0.1,
++    0.25,
++    0.5,
++    1.0,
++    2.5,
++    5.0,
++    15.0,
++    30.0,
++    60.0,
++    120.0,
++)
++
++
++def sanitize_metric_name(name: str) -> str:
++    cleaned = _INVALID_METRIC_CHARS.sub("_", name.strip())
++    if not cleaned:
++        return "unnamed"
++    if cleaned[0].isdigit():
++        cleaned = f"_{cleaned}"
++    return cleaned
++
++
++def escape_label_value(value: str) -> str:
++    return value.replace("\\", "\\\\").replace("\n", "\\n").replace('"', '\\"')
++
++
++def format_labels(labels: dict[str, str] | None) -> str:
++    if not labels:
++        return ""
++    parts = [f'{sanitize_metric_name(k)}="{escape_label_value(str(v))}"' for k, v in sorted(labels.items())]
++    return "{" + ",".join(parts) + "}"
++
++
++class PrometheusHistogram:
++    """Cumulative histogram compatible with ``histogram_quantile()``."""
++
++    def __init__(self, buckets: tuple[float, ...] = DEFAULT_DURATION_BUCKETS):
++        self.buckets: tuple[float, ...] = tuple(sorted(buckets))
++        self._counts: dict[tuple[tuple[str, str], ...], list[int]] = {}
++        self._sums: dict[tuple[tuple[str, str], ...], float] = {}
++        self._totals: dict[tuple[tuple[str, str], ...], int] = {}
++
++    def observe(self, value: float, labels: dict[str, str] | None = None) -> None:
++        key = tuple(sorted((labels or {}).items()))
++        bucket_counts = self._counts.get(key)
++        if bucket_counts is None:
++            bucket_counts = [0] * (len(self.buckets) + 1)  # +1 for +Inf
++            self._counts[key] = bucket_counts
++        for idx, bound in enumerate(self.buckets):
++            if value <= bound:
++                bucket_counts[idx] += 1
++        bucket_counts[-1] += 1
++        self._sums[key] = self._sums.get(key, 0.0) + float(value)
++        self._totals[key] = self._totals.get(key, 0) + 1
++
++    def render(self, name: str, help_text: str) -> list[str]:
++        mname = sanitize_metric_name(name)
++        lines = [f"# HELP {mname} {help_text}", f"# TYPE {mname} histogram"]
++        for key, counts in sorted(self._counts.items()):
++            base = dict(key)
++            for idx, bound in enumerate(self.buckets):
++                lbl = format_labels({**base, "le": f"{bound:g}"})
++                lines.append(f"{mname}_bucket{lbl} {counts[idx]}")
++            lines.append(f"{mname}_bucket{format_labels({**base, 'le': '+Inf'})} {counts[-1]}")
++            lbl_base = format_labels(base)
++            lines.append(f"{mname}_sum{lbl_base} {self._sums[key]:.6f}")
++            lines.append(f"{mname}_count{lbl_base} {self._totals[key]}")
++        return lines
++
++
++def render_voice_agent_metrics(
++    *,
++    metrics: Metrics | None = None,
++    buffer_stats_fn: Callable[[], dict[str, int]] | None = None,
++    queue_stats_fn: Callable[[], dict[str, int]] | None = None,
++    backend_fn: Callable[[], str] | None = None,
++    start_time: float | None = None,
++) -> str:
++    """Render Voice-Agent runtime metrics in Prometheus exposition format."""
++    lines: list[str] = []
++    if start_time is not None:
++        uptime = max(0.0, time.monotonic() - start_time)
++        lines.extend([
++            "# HELP voice_agent_uptime_seconds Process uptime in seconds.",
++            "# TYPE voice_agent_uptime_seconds gauge",
++            f"voice_agent_uptime_seconds {uptime:.3f}",
++        ])
++    if backend_fn is not None:
++        backend = backend_fn() or "unknown"
++        lines.extend([
++            "# HELP voice_agent_bridge_backend_info Active agent backend (1 = active).",
++            "# TYPE voice_agent_bridge_backend_info gauge",
++            f"voice_agent_bridge_backend_info{format_labels({'backend': backend})} 1",
++        ])
++
++    if metrics is not None:
++        snap = metrics.snapshot()
++        counts: dict[str, int] = snap.get("counts", {})
++        if counts:
++            lines.extend([
++                "# HELP voice_agent_events_total Turn, drop, and barge-in counters.",
++                "# TYPE voice_agent_events_total counter",
++            ])
++            for raw_name, val in sorted(counts.items()):
++                lines.append(f"voice_agent_events_total{format_labels({'event': raw_name})} {val}")
++
++        dists: dict[str, dict[str, Any]] = snap.get("distributions", {})
++        for raw_name, dist in sorted(dists.items()):
++            mname = f"voice_agent_{sanitize_metric_name(raw_name)}"
++            lines.extend([
++                f"# HELP {mname} Sampled distribution for {raw_name}.",
++                f"# TYPE {mname} summary",
++            ])
++            if dist.get("p50") is not None:
++                lines.append(f'{mname}{{quantile="0.5"}} {float(dist["p50"]):.4f}')
++            if dist.get("p95") is not None:
++                lines.append(f'{mname}{{quantile="0.95"}} {float(dist["p95"]):.4f}')
++            lines.append(f"{mname}_count {int(dist.get('n', 0))}")
++            if dist.get("last") is not None:
++                lines.extend([
++                    f"# HELP {mname}_last Most recent sample for {raw_name}.",
++                    f"# TYPE {mname}_last gauge",
++                    f"{mname}_last {float(dist['last']):.4f}",
++                ])
++
++    if buffer_stats_fn is not None:
++        bs = buffer_stats_fn()
++        for key, mtype in (
++            ("size", "gauge"),
++            ("capacity", "gauge"),
++            ("pending", "gauge"),
++            ("trigger_count", "gauge"),
++            ("total_pushed", "counter"),
++            ("total_evicted", "counter"),
++            ("total_triggered", "counter"),
++        ):
++            if key in bs:
++                mname = f"voice_agent_buffer_{key}"
++                lines.extend([
++                    f"# HELP {mname} ResponseRingBuffer {key}.",
++                    f"# TYPE {mname} {mtype}",
++                    f"{mname} {int(bs[key])}",
++                ])
++
++    if queue_stats_fn is not None:
++        qs = queue_stats_fn()
++        for key, mtype in (
++            ("queued", "gauge"),
++            ("in_flight", "gauge"),
++            ("acked", "gauge"),
++            ("dead_letter", "gauge"),
++            ("total_enqueued", "counter"),
++            ("total_deduped", "counter"),
++            ("total_acked", "counter"),
++            ("total_nacked", "counter"),
++            ("total_retried", "counter"),
++            ("total_dead_lettered", "counter"),
++            ("total_evicted", "counter"),
++        ):
++            if key in qs:
++                mname = f"voice_agent_queue_{key}"
++                lines.extend([
++                    f"# HELP {mname} AckMessageQueue {key}.",
++                    f"# TYPE {mname} {mtype}",
++                    f"{mname} {int(qs[key])}",
++                ])
++
++    return "\n".join(lines) + ("\n" if lines else "")
++
++
++class MetricsExporterServer:
++    """Async HTTP server serving Prometheus ``/metrics`` and ``/health``."""
++
++    def __init__(
++        self,
++        render_fn: Callable[[], str],
++        *,
++        host: str = "127.0.0.1",
++        port: int = 9108,
++    ):
++        self.render_fn = render_fn
++        self.host = host
++        self.port = int(port)
++        self._server: asyncio.AbstractServer | None = None
++
++    async def start(self) -> str:
++        self._server = await asyncio.start_server(self._handle_client, self.host, self.port)
++        sock = self._server.sockets[0]
++        bound_host, bound_port = sock.getsockname()[:2]
++        self.port = int(bound_port)
++        return f"http://{bound_host}:{self.port}/metrics"
++
++    async def stop(self) -> None:
++        server, self._server = self._server, None
++        if server is not None:
++            server.close()
++            with contextlib.suppress(Exception):
++                await server.wait_closed()
++
++    async def _send(
++        self,
++        writer: asyncio.StreamWriter,
++        status_code: int,
++        reason: str,
++        content_type: str,
++        body: str,
++    ) -> None:
++        payload = body.encode("utf-8")
++        head = (
++            f"HTTP/1.1 {status_code} {reason}\r\n"
++            f"Content-Type: {content_type}\r\n"
++            f"Content-Length: {len(payload)}\r\n"
++            "Connection: close\r\n\r\n"
++        ).encode("ascii")
++        writer.write(head + payload)
++        with contextlib.suppress(Exception):
++            await writer.drain()
++
++    async def _handle_client(
++        self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
++    ) -> None:
++        try:
++            try:
++                header_bytes = await asyncio.wait_for(
++                    reader.readuntil(b"\r\n\r\n"), timeout=5.0
++                )
++            except (asyncio.IncompleteReadError, TimeoutError, asyncio.LimitOverrunError):
++                await self._send(writer, 400, "Bad Request", "text/plain", "bad request\n")
++                return
++            first = header_bytes.decode("iso-8859-1", errors="replace").split("\r\n", 1)[0]
++            parts = first.split()
++            if len(parts) < 2:
++                await self._send(writer, 400, "Bad Request", "text/plain", "bad request\n")
++                return
++            method, path = parts[0].upper(), parts[1].split("?", 1)[0]
++            if method == "GET" and path == "/metrics":
++                await self._send(writer, 200, "OK", PROM_CONTENT_TYPE, self.render_fn())
++                return
++            if method == "GET" and path == "/health":
++                await self._send(writer, 200, "OK", "application/json", '{"ok":true}\n')
++                return
++            await self._send(writer, 404, "Not Found", "text/plain", "not found\n")
++        finally:
++            writer.close()
++            with contextlib.suppress(Exception):
++                await writer.wait_closed()
+diff --git a/src/voice_agent/providers/agent_bridge.py b/src/voice_agent/providers/agent_bridge.py
+index ee08b07..12f65dd 100644
+--- a/src/voice_agent/providers/agent_bridge.py
++++ b/src/voice_agent/providers/agent_bridge.py
+@@ -165,6 +165,8 @@ class AgentBridgeLLM:
+         self._active_job: asyncio.Task[str] | None = None
+         self._active_job_agent: AgentBackend = backend
+         self._active_job_prompt = ""
++        self._detached_jobs: list[asyncio.Task[str]] = []
++        self.max_detached_jobs = 3
+         self.selected_antigravity_conv_id = ""
+         self.selected_antigravity_conv_title = ""
+         self._last_listed_items: list[tuple[str, str, str]] = []
+@@ -426,10 +428,18 @@ class AgentBridgeLLM:
+         return await self.groq.warmup()
+ 
+     async def aclose(self) -> None:
++        jobs_to_cancel: list[asyncio.Task[str]] = []
+         if self._active_job is not None and not self._active_job.done():
+-            self._active_job.cancel()
++            jobs_to_cancel.append(self._active_job)
++        for t in self._detached_jobs:
++            if not t.done() and t not in jobs_to_cancel:
++                jobs_to_cancel.append(t)
++        for t in jobs_to_cancel:
++            t.cancel()
++        if jobs_to_cancel:
+             with contextlib.suppress(asyncio.CancelledError, Exception):
+-                await self._active_job
++                await asyncio.gather(*jobs_to_cancel, return_exceptions=True)
++        self._detached_jobs.clear()
+         await self.groq.aclose()
+         await self.summarizer.aclose()
+ 
+@@ -595,6 +605,8 @@ class AgentBridgeLLM:
+         model_used: str,
+         chat_id: str,
+     ) -> None:
++        if job in self._detached_jobs:
++            self._detached_jobs.remove(job)
+         if self._active_job is job:
+             self._active_job = None
+             self._active_job_agent = self.backend
+@@ -654,8 +666,18 @@ class AgentBridgeLLM:
+             # Only explicit cancel_active_request() / aclose() kills the subprocess.
+             if self._active_job is job and not job.done() and not job.cancelling():
+                 detached = True
++                self._detached_jobs = [t for t in self._detached_jobs if not t.done()]
++                while len(self._detached_jobs) >= self.max_detached_jobs:
++                    oldest = self._detached_jobs.pop(0)
++                    oldest.cancel()
++                    self._emit_buffer(
++                        f"cancelled oldest detached {agent_name} job "
++                        f"(cap={self.max_detached_jobs})"
++                    )
++                self._detached_jobs.append(job)
+                 self._emit_buffer(
+-                    f"{agent_name} continuing in background after voice barge-in"
++                    f"{agent_name} continuing in background after voice barge-in "
++                    f"(detached={len(self._detached_jobs)}/{self.max_detached_jobs})"
+                 )
+ 
+                 def _on_detached_done(t: asyncio.Task[str]) -> None:
+diff --git a/src/voice_agent/providers/agents/antigravity.py b/src/voice_agent/providers/agents/antigravity.py
+index 422fec8..e24c2de 100644
+--- a/src/voice_agent/providers/agents/antigravity.py
++++ b/src/voice_agent/providers/agents/antigravity.py
+@@ -203,7 +203,7 @@ class AntigravityAdapter:
+             "output_format": self.output_format,
+         }
+         try:
+-            async with httpx.AsyncClient(timeout=self.timeout_s + 5.0) as client:
++            async with httpx.AsyncClient(timeout=self.timeout_s + 15.0) as client:
+                 resp = await client.post(url, json=payload, headers=headers)
+         except (httpx.ConnectError, httpx.ConnectTimeout) as e:
+             raise AgentUnavailableError(
+diff --git a/src/voice_agent/services/antigravity_server.py b/src/voice_agent/services/antigravity_server.py
+index 4b894cf..d357a70 100644
+--- a/src/voice_agent/services/antigravity_server.py
++++ b/src/voice_agent/services/antigravity_server.py
+@@ -16,8 +16,14 @@ import hmac
+ import json
+ import os
+ import signal
++import time
+ from typing import Any
+ 
++from voice_agent.observability.prometheus import (
++    PROM_CONTENT_TYPE,
++    PrometheusHistogram,
++    format_labels,
++)
+ from voice_agent.providers.agents.antigravity import AntigravityAdapter, OutputFormat
+ from voice_agent.providers.agents.base import AgentUnavailableError
+ 
+@@ -47,6 +53,7 @@ class AntigravityServiceServer:
+         default_model: str = "",
+         output_format: OutputFormat = "json",
+         token: str = "",
++        max_concurrent_requests: int = 8,
+     ):
+         self.host = host
+         self.port = int(port)
+@@ -55,8 +62,16 @@ class AntigravityServiceServer:
+         self.default_model = default_model
+         self.output_format: OutputFormat = output_format
+         self.token = token
++        self.max_concurrent_requests = max(1, int(max_concurrent_requests))
+         self.default_conversation_id = ""
+         self._server: asyncio.AbstractServer | None = None
++        self._started_at = time.monotonic()
++        self._req_counts: dict[tuple[str, str], int] = {}
++        self._in_flight = 0
++        self._active_asks = 0
++        self._rejected_total = 0
++        self._ask_sem = asyncio.Semaphore(self.max_concurrent_requests)
++        self._latency = PrometheusHistogram()
+         self._status_adapter = AntigravityAdapter(
+             cwd=workdir,
+             timeout_s=timeout_s,
+@@ -64,6 +79,51 @@ class AntigravityServiceServer:
+             output_format=output_format,
+         )
+ 
++    def _record_metric(self, endpoint: str, status_code: int, duration_s: float) -> None:
++        key = (endpoint, str(status_code))
++        self._req_counts[key] = self._req_counts.get(key, 0) + 1
++        self._latency.observe(duration_s, {"endpoint": endpoint})
++
++    def render_metrics(self) -> str:
++        st = self._status_adapter.connection_status()
++        cli_ok = 1 if st.get("cli_available") else 0
++        uptime = max(0.0, time.monotonic() - self._started_at)
++        lines = [
++            "# HELP antigravity_uptime_seconds Service uptime in seconds.",
++            "# TYPE antigravity_uptime_seconds gauge",
++            f"antigravity_uptime_seconds {uptime:.3f}",
++            "# HELP antigravity_cli_available Whether local agy CLI is installed (1=yes, 0=no).",
++            "# TYPE antigravity_cli_available gauge",
++            f"antigravity_cli_available {cli_ok}",
++            "# HELP antigravity_in_flight_requests Active in-flight HTTP requests.",
++            "# TYPE antigravity_in_flight_requests gauge",
++            f"antigravity_in_flight_requests {self._in_flight}",
++            "# HELP antigravity_active_asks Active /ask executions holding concurrency slots.",
++            "# TYPE antigravity_active_asks gauge",
++            f"antigravity_active_asks {self._active_asks}",
++            "# HELP antigravity_max_concurrent_requests Configured max concurrent /ask executions.",
++            "# TYPE antigravity_max_concurrent_requests gauge",
++            f"antigravity_max_concurrent_requests {self.max_concurrent_requests}",
++            "# HELP antigravity_rejected_total Total /ask requests rejected with HTTP 429.",
++            "# TYPE antigravity_rejected_total counter",
++            f"antigravity_rejected_total {self._rejected_total}",
++        ]
++        if self._req_counts:
++            lines.extend([
++                "# HELP antigravity_requests_total Total HTTP requests handled.",
++                "# TYPE antigravity_requests_total counter",
++            ])
++            for (ep, code), count in sorted(self._req_counts.items()):
++                lbl = format_labels({"endpoint": ep, "status": code})
++                lines.append(f"antigravity_requests_total{lbl} {count}")
++        lines.extend(
++            self._latency.render(
++                "antigravity_request_duration_seconds",
++                "HTTP request duration in seconds.",
++            )
++        )
++        return "\n".join(lines) + "\n"
++
+     def _authorized(self, headers: dict[str, str]) -> bool:
+         if not self.token:
+             return True
+@@ -86,17 +146,17 @@ class AntigravityServiceServer:
+             with contextlib.suppress(Exception):
+                 await server.wait_closed()
+ 
+-    async def _send_json(
++    async def _send_raw(
+         self,
+         writer: asyncio.StreamWriter,
+         status_code: int,
+         reason: str,
+-        payload: dict[str, Any],
++        content_type: str,
++        body: bytes,
+     ) -> None:
+-        body = json.dumps(payload).encode("utf-8")
+         head = (
+             f"HTTP/1.1 {status_code} {reason}\r\n"
+-            "Content-Type: application/json\r\n"
++            f"Content-Type: {content_type}\r\n"
+             f"Content-Length: {len(body)}\r\n"
+             "Connection: close\r\n\r\n"
+         ).encode("ascii")
+@@ -104,6 +164,21 @@ class AntigravityServiceServer:
+         with contextlib.suppress(Exception):
+             await writer.drain()
+ 
++    async def _send_json(
++        self,
++        writer: asyncio.StreamWriter,
++        status_code: int,
++        reason: str,
++        payload: dict[str, Any],
++    ) -> None:
++        await self._send_raw(
++            writer,
++            status_code,
++            reason,
++            "application/json",
++            json.dumps(payload).encode("utf-8"),
++        )
++
+     async def _read_request(
+         self, reader: asyncio.StreamReader
+     ) -> tuple[str, str, dict[str, str], bytes] | None:
+@@ -141,50 +216,128 @@ class AntigravityServiceServer:
+                 return None
+         return method, path, headers, body
+ 
++    def _log_request(
++        self,
++        method: str,
++        path: str,
++        status_code: int,
++        duration_s: float,
++        *,
++        prompt_len: int | None = None,
++        error: str = "",
++    ) -> None:
++        extra = f" prompt_len={prompt_len}" if prompt_len is not None else ""
++        err_part = f" err={error[:160]!r}" if error else ""
++        print(
++            f"[antigravity-service] {method} {path} status={status_code} "
++            f"dur_ms={duration_s * 1000:.0f} active={self._active_asks}/{self.max_concurrent_requests}"
++            f"{extra}{err_part}",
++            flush=True,
++        )
++
+     async def _handle_client(
+         self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+     ) -> None:
++        t0 = time.perf_counter()
++        endpoint = "unknown"
++        method = "?"
++        path = "/"
++        status_code = 500
++        prompt_len: int | None = None
++        err_note = ""
++        self._in_flight += 1
+         try:
+             req = await self._read_request(reader)
+             if req is None:
++                status_code = 400
++                err_note = "bad request"
+                 await self._send_json(writer, 400, "Bad Request", {"ok": False, "error": "bad request"})
+                 return
+             method, path, headers, body = req
++            endpoint = path.lstrip("/") or "root"
++
++            if method == "GET" and path == "/metrics":
++                status_code = 200
++                await self._send_raw(
++                    writer,
++                    200,
++                    "OK",
++                    PROM_CONTENT_TYPE,
++                    self.render_metrics().encode("utf-8"),
++                )
++                return
+ 
+             if method == "GET" and path == "/health":
+                 st = self._status_adapter.connection_status()
+                 st["conversation_id"] = self.default_conversation_id
++                st["active_asks"] = self._active_asks
++                st["max_concurrent_requests"] = self.max_concurrent_requests
++                st["saturated"] = self._active_asks >= self.max_concurrent_requests
++                st["rejected_total"] = self._rejected_total
++                status_code = 200
+                 await self._send_json(
+                     writer, 200, "OK", {"ok": True, "service": "antigravity", **st}
+                 )
+                 return
+ 
+             if not self._authorized(headers):
++                status_code = 403
++                err_note = "forbidden"
+                 await self._send_json(writer, 403, "Forbidden", {"ok": False, "error": "forbidden"})
+                 return
+ 
+             if method == "POST" and path == "/reset":
+                 self.default_conversation_id = ""
++                status_code = 200
+                 await self._send_json(writer, 200, "OK", {"ok": True})
+                 return
+ 
+             if method != "POST" or path != "/ask":
++                status_code = 404
++                err_note = "not found"
+                 await self._send_json(writer, 404, "Not Found", {"ok": False, "error": "not found"})
+                 return
+ 
+             try:
+                 data = json.loads(body.decode("utf-8")) if body else {}
+             except (UnicodeDecodeError, json.JSONDecodeError):
++                status_code = 400
++                err_note = "invalid json"
+                 await self._send_json(writer, 400, "Bad Request", {"ok": False, "error": "invalid json"})
+                 return
+             if not isinstance(data, dict):
++                status_code = 400
++                err_note = "json object required"
+                 await self._send_json(writer, 400, "Bad Request", {"ok": False, "error": "json object required"})
+                 return
+             prompt = str(data.get("prompt") or "").strip()
++            prompt_len = len(prompt)
+             if not prompt:
++                status_code = 400
++                err_note = "prompt is required"
+                 await self._send_json(writer, 400, "Bad Request", {"ok": False, "error": "prompt is required"})
+                 return
+ 
++            # Bounded concurrency: fast-fail HTTP 429 instead of queuing into a 120s timeout cliff.
++            if self._active_asks >= self.max_concurrent_requests:
++                self._rejected_total += 1
++                status_code = 429
++                err_note = f"busy ({self._active_asks}/{self.max_concurrent_requests})"
++                await self._send_json(
++                    writer,
++                    429,
++                    "Too Many Requests",
++                    {
++                        "ok": False,
++                        "code": "busy",
++                        "error": (
++                            f"antigravity-service saturated "
++                            f"({self._active_asks}/{self.max_concurrent_requests} active)"
++                        ),
++                    },
++                )
++                return
++
+             model = str(data.get("model") or self.default_model).strip()
+             fmt = _normalize_output_format(data.get("output_format"), self.output_format)
+             has_conv_key = "conversation_id" in data
+@@ -200,9 +353,30 @@ class AntigravityServiceServer:
+                 output_format=fmt,
+             )
+             adapter.conversation_id = conv_id
++            self._active_asks += 1
+             try:
+-                reply = await adapter.ask(prompt)
++                async with self._ask_sem:
++                    reply = await asyncio.wait_for(
++                        adapter.ask(prompt),
++                        timeout=self.timeout_s + 2.0,
++                    )
++            except TimeoutError:
++                status_code = 504
++                err_note = f"timeout after {self.timeout_s:.0f}s"
++                await self._send_json(
++                    writer,
++                    504,
++                    "Gateway Timeout",
++                    {
++                        "ok": False,
++                        "code": "timeout",
++                        "error": f"Agent command timed out after {self.timeout_s:.0f}s",
++                    },
++                )
++                return
+             except AgentUnavailableError as e:
++                status_code = 503
++                err_note = str(e)
+                 await self._send_json(
+                     writer,
+                     503,
+@@ -211,17 +385,24 @@ class AntigravityServiceServer:
+                 )
+                 return
+             except Exception as e:
++                status_code = 502
++                err_note = str(e)[:400]
+                 await self._send_json(
+                     writer,
+                     502,
+                     "Bad Gateway",
+-                    {"ok": False, "code": "agent_error", "error": str(e)[:400]},
++                    {"ok": False, "code": "agent_error", "error": err_note},
+                 )
+                 return
++            finally:
++                self._active_asks -= 1
+ 
+-            if adapter.conversation_id:
++            # Only update default_conversation_id when caller omitted conversation_id,
++            # so explicit {"conversation_id": ""} never leaks into other callers' sessions.
++            if not has_conv_key and adapter.conversation_id:
+                 self.default_conversation_id = adapter.conversation_id
+             last = adapter.last_result
++            status_code = 200
+             await self._send_json(
+                 writer,
+                 200,
+@@ -234,6 +415,13 @@ class AntigravityServiceServer:
+                 },
+             )
+         finally:
++            dur = time.perf_counter() - t0
++            self._in_flight -= 1
++            self._record_metric(endpoint, status_code, dur)
++            if path in ("/ask", "/reset") or status_code >= 400:
++                self._log_request(
++                    method, path, status_code, dur, prompt_len=prompt_len, error=err_note
++                )
+             writer.close()
+             with contextlib.suppress(Exception):
+                 await writer.wait_closed()
+@@ -251,6 +439,7 @@ async def serve_from_env() -> int:
+         os.environ.get("ANTIGRAVITY_OUTPUT_FORMAT", "json"), "json"
+     )
+     token = os.environ.get("ANTIGRAVITY_SERVICE_TOKEN", "").strip()
++    max_concurrent = int(os.environ.get("ANTIGRAVITY_MAX_CONCURRENT", "8"))
+ 
+     srv = AntigravityServiceServer(
+         host=host,
+@@ -260,12 +449,14 @@ async def serve_from_env() -> int:
+         default_model=default_model,
+         output_format=output_format,
+         token=token,
++        max_concurrent_requests=max_concurrent,
+     )
+     bound_host, bound_port = await srv.start()
+     st = srv._status_adapter.connection_status()
+     print(
+         f"[antigravity-service] listening at http://{bound_host}:{bound_port} "
+-        f"(cli={st['active_path']}, workdir={workdir or 'default'})",
++        f"(cli={st['active_path']}, workdir={workdir or 'default'}, "
++        f"max_concurrent={srv.max_concurrent_requests})",
+         flush=True,
+     )
+ 
+diff --git a/tests/test_antigravity_service.py b/tests/test_antigravity_service.py
+index d533d21..3927307 100644
+--- a/tests/test_antigravity_service.py
++++ b/tests/test_antigravity_service.py
+@@ -124,3 +124,149 @@ async def _run_sync(fn, *args):
+     import asyncio
+ 
+     return await asyncio.to_thread(fn, *args)
++
++
++@pytest.mark.asyncio
++async def test_antigravity_service_backpressure_conv_isolation_and_timeout(monkeypatch) -> None:
++    import asyncio
++
++    gate = asyncio.Event()
++    entered = 0
++
++    class _ControlledAdapter:
++        def __init__(self, cwd=None, timeout_s=120.0, model="", output_format="json"):
++            self.conversation_id = ""
++            self.last_result = None
++
++        def connection_status(self) -> dict[str, Any]:
++            return {"cli_available": True, "active_path": "agy_cli", "output_format": "json"}
++
++        async def ask(self, prompt: str) -> str:
++            nonlocal entered
++            if prompt == "hang":
++                await asyncio.sleep(5.0)
++                return "too late"
++            if prompt == "hold":
++                entered += 1
++                await gate.wait()
++                self.conversation_id = "conv-hold"
++                return "held-ok"
++            self.conversation_id = f"conv-{prompt}"
++            return f"ok:{prompt}"
++
++    monkeypatch.setattr(
++        "voice_agent.services.antigravity_server.AntigravityAdapter",
++        _ControlledAdapter,
++    )
++    srv = AntigravityServiceServer(
++        host="127.0.0.1", port=0, timeout_s=0.1, max_concurrent_requests=1
++    )
++    _, port = await srv.start()
++    base = f"http://127.0.0.1:{port}"
++    try:
++        # 1. Explicit conversation_id="" MUST NOT overwrite default_conversation_id.
++        code, r1 = await _run_sync(_http_json, "POST", f"{base}/ask", {"prompt": "fresh", "conversation_id": ""})
++        assert code == 200 and r1["conversation_id"] == "conv-fresh"
++        assert srv.default_conversation_id == ""
++
++        # Omitting conversation_id DOES update default_conversation_id.
++        code, r2 = await _run_sync(_http_json, "POST", f"{base}/ask", {"prompt": "default"})
++        assert code == 200 and r2["conversation_id"] == "conv-default"
++        assert srv.default_conversation_id == "conv-default"
++
++        # 2. Bounded concurrency: 1st request holds slot, 2nd fast-fails with HTTP 429.
++        hold_task = asyncio.create_task(
++            _run_sync(_http_json, "POST", f"{base}/ask", {"prompt": "hold", "conversation_id": ""})
++        )
++        for _ in range(30):
++            if entered == 1:
++                break
++            await asyncio.sleep(0.01)
++        assert entered == 1
++
++        h_code, health = await _run_sync(_http_json, "GET", f"{base}/health")
++        assert h_code == 200 and health["saturated"] is True and health["active_asks"] == 1
++
++        busy_code, busy_body = await _run_sync(_http_json, "POST", f"{base}/ask", {"prompt": "burst"})
++        assert busy_code == 429 and busy_body["code"] == "busy"
++        assert "antigravity_rejected_total 1" in srv.render_metrics()
++
++        gate.set()
++        hold_code, _ = await hold_task
++        assert hold_code == 200
++        # Hold used explicit conversation_id="" so default stays untouched.
++        assert srv.default_conversation_id == "conv-default"
++
++        # 3. Server-side timeout returns HTTP 504 promptly.
++        t_code, t_body = await _run_sync(_http_json, "POST", f"{base}/ask", {"prompt": "hang"})
++        assert t_code == 504 and t_body["code"] == "timeout"
++    finally:
++        await srv.stop()
++
++
++@pytest.mark.asyncio
++async def test_bridge_caps_and_cancels_detached_background_jobs() -> None:
++    import asyncio
++
++    from voice_agent.providers.agent_bridge import AgentBridgeLLM
++
++    cancelled: list[str] = []
++
++    class _SlowAdapter:
++        name = "antigravity"
++        model = ""
++        conversation_id = ""
++
++        def reset_session(self) -> None:
++            pass
++
++        def connection_status(self) -> dict[str, Any]:
++            return {"active_path": "remote_service"}
++
++        async def ask(self, prompt: str) -> str:
++            try:
++                await asyncio.sleep(10.0)
++            except asyncio.CancelledError:
++                cancelled.append(prompt)
++                raise
++            return f"done:{prompt}"
++
++    class _FakeGroq:
++        model = "m"
++        max_tokens = 64
++        reasoning_effort = None
++        history: list[dict[str, str]] = [{"role": "system", "content": "sys"}]
++        _pending_user: str | None = None
++
++        class _Client:
++            api_key = "k"
++
++        client = _Client()
++
++        async def aclose(self) -> None:
++            pass
++
++    bridge = AgentBridgeLLM(
++        _FakeGroq(),  # type: ignore[arg-type]
++        backend="antigravity",
++        enable_llm_router=False,
++        adapters={"antigravity": _SlowAdapter()},  # type: ignore[dict-item]
++    )
++    bridge.max_detached_jobs = 2
++
++    for prompt in ("fix auth bug one", "fix auth bug two", "fix auth bug three"):
++        gen = bridge.stream_response(prompt)
++        await gen.__anext__()
++        consumer = asyncio.create_task(gen.__anext__())
++        await asyncio.sleep(0.02)
++        consumer.cancel()
++        with pytest.raises(asyncio.CancelledError):
++            await consumer
++
++    await asyncio.sleep(0.02)
++    assert len(bridge._detached_jobs) == 2
++    assert "fix auth bug one" in cancelled
++
++    await bridge.aclose()
++    assert bridge._detached_jobs == []
++    assert len(cancelled) == 3
+diff --git a/tests/test_observability_prom.py b/tests/test_observability_prom.py
+new file mode 100644
+index 0000000..9a1f098
+--- /dev/null
++++ b/tests/test_observability_prom.py
+@@ -0,0 +1,145 @@
++"""Tests for Prometheus exporter, Antigravity /metrics, Grafana dashboard, and load tests."""
++from __future__ import annotations
++
++import ast
++import asyncio
++import json
++import urllib.error
++import urllib.request
++from pathlib import Path
++
++import pytest
++
++from voice_agent.observability.metrics import Metrics
++from voice_agent.observability.prometheus import (
++    PROM_CONTENT_TYPE,
++    MetricsExporterServer,
++    PrometheusHistogram,
++    escape_label_value,
++    render_voice_agent_metrics,
++    sanitize_metric_name,
++)
++from voice_agent.providers.message_queue import AckMessageQueue
++from voice_agent.providers.response_buffer import ResponseRingBuffer
++from voice_agent.services.antigravity_server import AntigravityServiceServer
++
++ROOT = Path(__file__).resolve().parents[1]
++
++
++def _get(url: str) -> tuple[int, str, str]:
++    try:
++        with urllib.request.urlopen(url, timeout=3.0) as resp:
++            return (
++                resp.status,
++                resp.headers.get("Content-Type", ""),
++                resp.read().decode("utf-8"),
++            )
++    except urllib.error.HTTPError as e:
++        return e.code, e.headers.get("Content-Type", ""), e.read().decode("utf-8")
++
++
++def test_prometheus_helpers_and_histogram() -> None:
++    assert sanitize_metric_name("turn-dropped:foo bar") == "turn_dropped:foo_bar"
++    assert sanitize_metric_name("9lives") == "_9lives"
++    assert escape_label_value('a\\"b\nc') == 'a\\\\\\"b\\nc'
++
++    h = PrometheusHistogram(buckets=(0.1, 0.5, 1.0))
++    h.observe(0.05, {"endpoint": "health"})
++    h.observe(0.75, {"endpoint": "health"})
++    h.observe(2.0, {"endpoint": "health"})
++    text = "\n".join(h.render("req_dur", "Request duration."))
++    assert "# TYPE req_dur histogram" in text
++    assert 'req_dur_bucket{endpoint="health",le="0.1"} 1' in text
++    assert 'req_dur_bucket{endpoint="health",le="0.5"} 1' in text
++    assert 'req_dur_bucket{endpoint="health",le="1"} 2' in text
++    assert 'req_dur_bucket{endpoint="health",le="+Inf"} 3' in text
++    assert 'req_dur_count{endpoint="health"} 3' in text
++    assert 'req_dur_sum{endpoint="health"} 2.800000' in text
++
++
++def test_render_voice_agent_metrics_includes_buffer_queue_and_latency() -> None:
++    m = Metrics()
++    m.count("turn_committed", 3)
++    m.count("barge:text", 1)
++    m.sample("ttfa_ms", 200.0)
++    m.sample("ttfa_ms", 420.0)
++
++    buf = ResponseRingBuffer(capacity=8, trigger_count=1)
++    buf.push("antigravity", "run tests", "ok")
++
++    q = AckMessageQueue(capacity=8)
++    q.enqueue("antigravity", "summary")
++
++    body = render_voice_agent_metrics(
++        metrics=m,
++        buffer_stats_fn=buf.stats,
++        queue_stats_fn=q.stats,
++        backend_fn=lambda: "antigravity",
++        start_time=0.0,
++    )
++    assert "voice_agent_uptime_seconds " in body
++    assert 'voice_agent_bridge_backend_info{backend="antigravity"} 1' in body
++    assert 'voice_agent_events_total{event="turn_committed"} 3' in body
++    assert 'voice_agent_events_total{event="barge:text"} 1' in body
++    assert 'voice_agent_ttfa_ms{quantile="0.5"} ' in body
++    assert "voice_agent_ttfa_ms_count 2" in body
++    assert "voice_agent_buffer_pending 1" in body
++    assert "voice_agent_queue_queued 1" in body
++
++
++@pytest.mark.asyncio
++async def test_metrics_exporter_server_and_antigravity_metrics() -> None:
++    exp = MetricsExporterServer(lambda: "# HELP ok OK\n# TYPE ok gauge\nok 1\n", host="127.0.0.1", port=0)
++    url = await exp.start()
++    try:
++        code, ctype, body = await asyncio.to_thread(_get, url)
++        assert code == 200
++        assert PROM_CONTENT_TYPE.split(";")[0] in ctype
++        assert "ok 1" in body
++
++        h_code, _, h_body = await asyncio.to_thread(_get, url.replace("/metrics", "/health"))
++        assert h_code == 200 and '"ok":true' in h_body
++
++        m_code, _, _ = await asyncio.to_thread(_get, url.replace("/metrics", "/nope"))
++        assert m_code == 404
++    finally:
++        await exp.stop()
++
++    srv = AntigravityServiceServer(host="127.0.0.1", port=0)
++    _, port = await srv.start()
++    base = f"http://127.0.0.1:{port}"
++    try:
++        h_code, _, _ = await asyncio.to_thread(_get, f"{base}/health")
++        assert h_code == 200
++        code, ctype, body = await asyncio.to_thread(_get, f"{base}/metrics")
++        assert code == 200
++        assert PROM_CONTENT_TYPE.split(";")[0] in ctype
++        assert "antigravity_cli_available " in body
++        assert 'antigravity_requests_total{endpoint="health",status="200"} 1' in body
++        assert 'antigravity_request_duration_seconds_bucket{endpoint="health",le="+Inf"} 1' in body
++    finally:
++        await srv.stop()
++
++
++def test_monitoring_and_loadtest_assets_valid() -> None:
++    prom_cfg = (ROOT / "monitoring" / "prometheus" / "prometheus.yml").read_text(encoding="utf-8")
++    assert "antigravity-service:8780" in prom_cfg
++    assert "voice-agent:9108" in prom_cfg
++
++    ds_cfg = (ROOT / "monitoring" / "grafana" / "provisioning" / "datasources" / "prometheus.yml").read_text(encoding="utf-8")
++    assert "uid: prometheus" in ds_cfg
++    assert "http://prometheus:9090" in ds_cfg
++
++    dashboard = json.loads((ROOT / "monitoring" / "grafana" / "dashboards" / "voice-agent.json").read_text(encoding="utf-8"))
++    assert len(dashboard["panels"]) >= 10
++    for panel in dashboard["panels"]:
++        assert panel["datasource"]["uid"] == "prometheus"
++        assert panel["targets"]
++
++    locust_src = (ROOT / "loadtest" / "locustfile.py").read_text(encoding="utf-8")
++    ast.parse(locust_src)
++    assert "AntigravityServiceUser" in locust_src
++
++    k6_src = (ROOT / "loadtest" / "k6" / "script.js").read_text(encoding="utf-8")
++    assert "k6/http" in k6_src
++    assert "thresholds" in k6_src

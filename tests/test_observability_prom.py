@@ -61,8 +61,8 @@ def test_render_voice_agent_metrics_includes_buffer_queue_and_latency() -> None:
     m = Metrics()
     m.count("turn_committed", 3)
     m.count("barge:text", 1)
-    m.sample("ttfa_ms", 200.0)
     m.sample("ttfa_ms", 420.0)
+    m.sample("ttfa_ms", 200.0)
 
     buf = ResponseRingBuffer(capacity=8, trigger_count=1)
     buf.push("antigravity", "run tests", "ok")
@@ -82,7 +82,9 @@ def test_render_voice_agent_metrics_includes_buffer_queue_and_latency() -> None:
     assert 'voice_agent_events_total{event="turn_committed"} 3' in body
     assert 'voice_agent_events_total{event="barge:text"} 1' in body
     assert 'voice_agent_ttfa_ms{quantile="0.5"} ' in body
+    assert "voice_agent_ttfa_ms_sum 620.0000" in body
     assert "voice_agent_ttfa_ms_count 2" in body
+    assert "voice_agent_ttfa_ms_last 200.0000" in body
     assert "voice_agent_buffer_pending 1" in body
     assert "voice_agent_queue_queued 1" in body
 
@@ -111,11 +113,16 @@ async def test_metrics_exporter_server_and_antigravity_metrics() -> None:
     try:
         h_code, _, _ = await asyncio.to_thread(_get, f"{base}/health")
         assert h_code == 200
+        # Arbitrary 404 path must collapse to endpoint="other" (bounded cardinality).
+        miss_code, _, _ = await asyncio.to_thread(_get, f"{base}/random-probe-123")
+        assert miss_code == 404
         code, ctype, body = await asyncio.to_thread(_get, f"{base}/metrics")
         assert code == 200
         assert PROM_CONTENT_TYPE.split(";")[0] in ctype
         assert "antigravity_cli_available " in body
         assert 'antigravity_requests_total{endpoint="health",status="200"} 1' in body
+        assert 'antigravity_requests_total{endpoint="other",status="404"} 1' in body
+        assert "random-probe-123" not in body
         assert 'antigravity_request_duration_seconds_bucket{endpoint="health",le="+Inf"} 1' in body
     finally:
         await srv.stop()
