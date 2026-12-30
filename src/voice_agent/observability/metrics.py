@@ -38,8 +38,13 @@ class Metrics:
             dists = {}
             for name, vals in self._samples.items():
                 s = sorted(vals)
-                dists[name] = {"n": len(s), "last": s[-1],
-                               "p50": self._pct(s, 50), "p95": self._pct(s, 95)}
+                dists[name] = {
+                    "n": len(s),
+                    "last": vals[-1],
+                    "sum": sum(vals),
+                    "p50": self._pct(s, 50),
+                    "p95": self._pct(s, 95),
+                }
             return {"counts": counts, "distributions": dists}
 
     def reset(self) -> None:

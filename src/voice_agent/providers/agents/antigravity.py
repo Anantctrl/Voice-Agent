@@ -203,7 +203,7 @@ class AntigravityAdapter:
             "output_format": self.output_format,
         }
         try:
-            async with httpx.AsyncClient(timeout=self.timeout_s + 5.0) as client:
+            async with httpx.AsyncClient(timeout=self.timeout_s + 15.0) as client:
                 resp = await client.post(url, json=payload, headers=headers)
         except (httpx.ConnectError, httpx.ConnectTimeout) as e:
             raise AgentUnavailableError(
@@ -218,10 +218,13 @@ class AntigravityAdapter:
             data = resp.json()
         except ValueError:
             data = {}
-        if resp.status_code == 503:
-            raise AgentUnavailableError(
-                str(data.get("error") or "Antigravity service reported CLI unavailable.")
+        if resp.status_code in (429, 503):
+            default_msg = (
+                "Antigravity service is busy right now."
+                if resp.status_code == 429
+                else "Antigravity service reported CLI unavailable."
             )
+            raise AgentUnavailableError(str(data.get("error") or default_msg))
         if resp.status_code >= 400 or not data.get("ok", True):
             raise RuntimeError(
                 str(data.get("error") or f"Antigravity service HTTP {resp.status_code}")

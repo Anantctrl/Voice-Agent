@@ -165,6 +165,8 @@ class AgentBridgeLLM:
         self._active_job: asyncio.Task[str] | None = None
         self._active_job_agent: AgentBackend = backend
         self._active_job_prompt = ""
+        self._detached_jobs: list[asyncio.Task[str]] = []
+        self.max_detached_jobs = 3
         self.selected_antigravity_conv_id = ""
         self.selected_antigravity_conv_title = ""
         self._last_listed_items: list[tuple[str, str, str]] = []
@@ -426,10 +428,18 @@ class AgentBridgeLLM:
         return await self.groq.warmup()
 
     async def aclose(self) -> None:
+        jobs_to_cancel: list[asyncio.Task[str]] = []
         if self._active_job is not None and not self._active_job.done():
-            self._active_job.cancel()
+            jobs_to_cancel.append(self._active_job)
+        for t in self._detached_jobs:
+            if not t.done() and t not in jobs_to_cancel:
+                jobs_to_cancel.append(t)
+        for t in jobs_to_cancel:
+            t.cancel()
+        if jobs_to_cancel:
             with contextlib.suppress(asyncio.CancelledError, Exception):
-                await self._active_job
+                await asyncio.gather(*jobs_to_cancel, return_exceptions=True)
+        self._detached_jobs.clear()
         await self.groq.aclose()
         await self.summarizer.aclose()
 
@@ -595,6 +605,8 @@ class AgentBridgeLLM:
         model_used: str,
         chat_id: str,
     ) -> None:
+        if job in self._detached_jobs:
+            self._detached_jobs.remove(job)
         if self._active_job is job:
             self._active_job = None
             self._active_job_agent = self.backend
@@ -651,11 +663,22 @@ class AgentBridgeLLM:
             raw_reply = await asyncio.shield(job)
         except asyncio.CancelledError:
             # Voice barge-in cancels the spoken turn, NOT the running coding agent.
-            # Only explicit cancel_active_request() / aclose() kills the subprocess.
-            if self._active_job is job and not job.done() and not job.cancelling():
+            # Track even if _active_job was replaced concurrently so no task leaks untracked.
+            if not job.done() and not job.cancelling():
                 detached = True
+                if job not in self._detached_jobs:
+                    self._detached_jobs = [t for t in self._detached_jobs if not t.done()]
+                    while len(self._detached_jobs) >= self.max_detached_jobs:
+                        oldest = self._detached_jobs.pop(0)
+                        oldest.cancel()
+                        self._emit_buffer(
+                            f"cancelled oldest detached {agent_name} job "
+                            f"(cap={self.max_detached_jobs})"
+                        )
+                    self._detached_jobs.append(job)
                 self._emit_buffer(
-                    f"{agent_name} continuing in background after voice barge-in"
+                    f"{agent_name} continuing in background after voice barge-in "
+                    f"(detached={len(self._detached_jobs)}/{self.max_detached_jobs})"
                 )
 
                 def _on_detached_done(t: asyncio.Task[str]) -> None:

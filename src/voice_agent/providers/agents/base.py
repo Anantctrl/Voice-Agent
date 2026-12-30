@@ -112,7 +112,7 @@ async def run_cli(
         with contextlib.suppress(Exception):
             await asyncio.wait_for(proc.wait(), 2.0)
         close_proc_transport(proc)
-        raise RuntimeError(f"Agent command timed out after {timeout_s:.0f}s") from e
+        raise TimeoutError(f"Agent command timed out after {timeout_s:.0f}s") from e
     return (
         int(proc.returncode or 0),
         stdout_b.decode("utf-8", errors="replace"),
