@@ -37,7 +37,9 @@ async def test_antigravity_service_health_auth_ask_and_reset(monkeypatch) -> Non
     seen: list[tuple[str, str, str]] = []
 
     class _FakeAdapter:
-        def __init__(self, cwd=None, timeout_s=120.0, model="", output_format="json"):
+        def __init__(
+            self, cwd=None, timeout_s=120.0, model="", output_format="json", on_spawn=None, on_exit=None
+        ):
             self.cwd = cwd
             self.model = model
             self.output_format = output_format
@@ -134,7 +136,9 @@ async def test_antigravity_service_backpressure_conv_isolation_and_timeout(monke
     entered = 0
 
     class _ControlledAdapter:
-        def __init__(self, cwd=None, timeout_s=120.0, model="", output_format="json"):
+        def __init__(
+            self, cwd=None, timeout_s=120.0, model="", output_format="json", on_spawn=None, on_exit=None
+        ):
             self.conversation_id = ""
             self.last_result = None
 

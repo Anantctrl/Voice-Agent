@@ -1,0 +1,25 @@
+# Isolated experiment & solver sub-container (zero .env, zero agy quota, zero third-party deps).
+FROM python:3.11-slim
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PYTHONPATH=/app/src
+
+RUN useradd --create-home --shell /bin/bash appuser \
+    && mkdir -p /app/src/voice_agent/providers /app/scripts \
+    && chown -R appuser:appuser /app
+
+# Mirror Dockerfile.antigravity: copy only zero-dependency modules (observability, agents, services).
+COPY --chown=appuser:appuser src/voice_agent/observability /app/src/voice_agent/observability
+COPY --chown=appuser:appuser src/voice_agent/providers/__init__.py /app/src/voice_agent/providers/__init__.py
+COPY --chown=appuser:appuser src/voice_agent/providers/agents /app/src/voice_agent/providers/agents
+COPY --chown=appuser:appuser src/voice_agent/services /app/src/voice_agent/services
+COPY --chown=appuser:appuser scripts/experiment_approaches.py /app/scripts/experiment_approaches.py
+
+# Empty package root avoids importing pydantic-settings from the full voice_agent.__init__.
+RUN touch /app/src/voice_agent/__init__.py \
+    && chown appuser:appuser /app/src/voice_agent/__init__.py
+
+USER appuser
+WORKDIR /app
+CMD ["python", "scripts/experiment_approaches.py"]

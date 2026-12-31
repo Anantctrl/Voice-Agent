@@ -4,9 +4,11 @@ Zero third-party dependencies (pure asyncio + stdlib), designed to run inside
 ``Dockerfile.antigravity`` while Voice-Agent runs in ``Dockerfile.voice-agent``.
 
 Endpoints:
-  - ``GET  /health`` — service + ``agy`` CLI status (used by Docker healthcheck)
-  - ``POST /ask``    — runs ``agy -p`` with JSON output and optional conversation ID
-  - ``POST /reset``  — clears the server's default conversation ID
+  - ``GET  /health``  — liveness + ``agy`` CLI / degradation diagnostics (Docker healthcheck)
+  - ``GET  /ready``   — readiness probe (``503`` when CLI missing or degraded)
+  - ``GET  /metrics`` — Prometheus metrics (intentionally unauthenticated on loopback / ``voice-net``)
+  - ``POST /ask``     — runs ``agy -p`` with JSON output and optional conversation ID
+  - ``POST /reset``   — increments session epoch and clears default conversation ID
 """
 from __future__ import annotations
 
@@ -14,9 +16,11 @@ import asyncio
 import contextlib
 import hmac
 import json
+import math
 import os
 import signal
 import time
+from collections.abc import Mapping
 from typing import Any
 
 from voice_agent.observability.prometheus import (
@@ -24,12 +28,102 @@ from voice_agent.observability.prometheus import (
     PrometheusHistogram,
     format_labels,
 )
-from voice_agent.providers.agents.antigravity import AntigravityAdapter, OutputFormat
-from voice_agent.providers.agents.base import AgentUnavailableError
+from voice_agent.providers.agents.antigravity import (
+    AntigravityAdapter,
+    OutputFormat,
+    PromptValidationError,
+    validate_prompt,
+)
+from voice_agent.providers.agents.base import AgentUnavailableError, terminate_pgid
 
 TOKEN_HEADER = "x-bridge-token"
 MAX_BODY_BYTES = 2 * 1024 * 1024
-_KNOWN_ENDPOINTS = frozenset({"health", "metrics", "ask", "reset"})
+_KNOWN_ENDPOINTS = frozenset({"health", "ready", "metrics", "ask", "reset"})
+
+
+class _UnsupportedEncodingError(Exception):
+    """Raised when a client sends unsupported Transfer-Encoding (e.g. chunked)."""
+
+
+def _parse_int_env(
+    name: str,
+    default: int,
+    *,
+    min_value: int,
+    max_value: int | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> int:
+    env = os.environ if environ is None else environ
+    raw = env.get(name)
+    if raw is None or not raw.strip():
+        value = default
+    else:
+        try:
+            value = int(raw.strip())
+        except ValueError as e:
+            raise ValueError(f"{name} must be an integer, got {raw!r}") from e
+    if value < min_value or (max_value is not None and value > max_value):
+        hi = f"..{max_value}" if max_value is not None else "+"
+        raise ValueError(f"{name} out of range ({min_value}{hi}), got {value}")
+    return value
+
+
+def _parse_float_env(
+    name: str,
+    default: float,
+    *,
+    min_value: float,
+    environ: Mapping[str, str] | None = None,
+) -> float:
+    env = os.environ if environ is None else environ
+    raw = env.get(name)
+    if raw is None or not raw.strip():
+        value = default
+    else:
+        try:
+            value = float(raw.strip())
+        except ValueError as e:
+            raise ValueError(f"{name} must be a number, got {raw!r}") from e
+    if not math.isfinite(value) or value <= min_value:
+        raise ValueError(f"{name} must be a finite number > {min_value}, got {value}")
+    return value
+
+
+def parse_service_config_from_env(environ: Mapping[str, str] | None = None) -> dict[str, Any]:
+    """Parse and validate environment configuration for AntigravityServiceServer."""
+    env = os.environ if environ is None else environ
+    host = (env.get("ANTIGRAVITY_SERVICE_HOST", "0.0.0.0") or "").strip() or "0.0.0.0"
+    port = _parse_int_env(
+        "ANTIGRAVITY_SERVICE_PORT", 8780, min_value=1, max_value=65535, environ=env
+    )
+    workdir = (env.get("ANTIGRAVITY_WORKDIR", "/workspace") or "").strip()
+    if workdir and not os.path.isdir(workdir):
+        workdir = ""
+    timeout_s = _parse_float_env(
+        "ANTIGRAVITY_TIMEOUT_S", 120.0, min_value=0.0, environ=env
+    )
+    default_model = (env.get("ANTIGRAVITY_MODEL", "") or "").strip()
+    output_format = _normalize_output_format(
+        env.get("ANTIGRAVITY_OUTPUT_FORMAT", "json"), "json"
+    )
+    token = (env.get("ANTIGRAVITY_SERVICE_TOKEN", "") or "").strip()
+    max_concurrent = _parse_int_env(
+        "ANTIGRAVITY_MAX_CONCURRENT", 8, min_value=1, environ=env
+    )
+    degraded_threshold = _parse_int_env(
+        "ANTIGRAVITY_DEGRADED_THRESHOLD", 3, min_value=1, environ=env
+    )
+    return {
+        "host": host,
+        "port": port,
+        "workdir": workdir,
+        "timeout_s": timeout_s,
+        "default_model": default_model,
+        "output_format": output_format,
+        "token": token,
+        "max_concurrent_requests": max_concurrent,
+        "degraded_threshold": degraded_threshold,
+    }
 
 
 def _normalize_output_format(value: Any, default: OutputFormat) -> OutputFormat:
@@ -55,6 +149,7 @@ class AntigravityServiceServer:
         output_format: OutputFormat = "json",
         token: str = "",
         max_concurrent_requests: int = 8,
+        degraded_threshold: int = 3,
     ):
         self.host = host
         self.port = int(port)
@@ -64,7 +159,14 @@ class AntigravityServiceServer:
         self.output_format: OutputFormat = output_format
         self.token = token
         self.max_concurrent_requests = max(1, int(max_concurrent_requests))
+        self.degraded_threshold = max(1, int(degraded_threshold))
         self.default_conversation_id = ""
+        self._session_epoch = 0
+        self._default_session_active = False
+        self._active_pgids: set[int] = set()
+        self._last_success_at: float | None = None
+        self._last_error_code = ""
+        self._consecutive_failures = 0
         self._server: asyncio.AbstractServer | None = None
         self._started_at = time.monotonic()
         self._req_counts: dict[tuple[str, str], int] = {}
@@ -80,14 +182,47 @@ class AntigravityServiceServer:
             output_format=output_format,
         )
 
+    @property
+    def is_degraded(self) -> bool:
+        return self._consecutive_failures >= self.degraded_threshold
+
+    def _record_upstream_failure(self, code: str) -> None:
+        self._consecutive_failures += 1
+        self._last_error_code = code
+
+    def _record_upstream_success(self) -> None:
+        self._consecutive_failures = 0
+        self._last_error_code = ""
+        self._last_success_at = time.time()
+
+    def _status_payload(self) -> dict[str, Any]:
+        st = self._status_adapter.connection_status()
+        st["conversation_id"] = self.default_conversation_id
+        st["active_asks"] = self._active_asks
+        st["max_concurrent_requests"] = self.max_concurrent_requests
+        st["saturated"] = self._active_asks >= self.max_concurrent_requests
+        st["rejected_total"] = self._rejected_total
+        st["default_session_active"] = self._default_session_active
+        st["active_pgids"] = len(self._active_pgids)
+        st["last_success_at"] = self._last_success_at
+        st["last_error_code"] = self._last_error_code
+        st["consecutive_failures"] = self._consecutive_failures
+        st["degraded"] = self.is_degraded
+        st["degraded_threshold"] = self.degraded_threshold
+        return st
+
     def _record_metric(self, endpoint: str, status_code: int, duration_s: float) -> None:
         key = (endpoint, str(status_code))
         self._req_counts[key] = self._req_counts.get(key, 0) + 1
         self._latency.observe(duration_s, {"endpoint": endpoint})
 
     def render_metrics(self) -> str:
+        # /metrics is intentionally unauthenticated on 127.0.0.1 / internal voice-net
+        # so Prometheus can scrape without sharing ANTIGRAVITY_SERVICE_TOKEN.
         st = self._status_adapter.connection_status()
         cli_ok = 1 if st.get("cli_available") else 0
+        degraded = 1 if self.is_degraded else 0
+        default_busy = 1 if self._default_session_active else 0
         uptime = max(0.0, time.monotonic() - self._started_at)
         lines = [
             "# HELP antigravity_uptime_seconds Service uptime in seconds.",
@@ -96,6 +231,18 @@ class AntigravityServiceServer:
             "# HELP antigravity_cli_available Whether local agy CLI is installed (1=yes, 0=no).",
             "# TYPE antigravity_cli_available gauge",
             f"antigravity_cli_available {cli_ok}",
+            "# HELP antigravity_degraded Whether upstream failures reached degraded threshold (1=yes, 0=no).",
+            "# TYPE antigravity_degraded gauge",
+            f"antigravity_degraded {degraded}",
+            "# HELP antigravity_consecutive_failures Consecutive upstream /ask failures (502/503/504).",
+            "# TYPE antigravity_consecutive_failures gauge",
+            f"antigravity_consecutive_failures {self._consecutive_failures}",
+            "# HELP antigravity_active_pgids Tracked active child process groups.",
+            "# TYPE antigravity_active_pgids gauge",
+            f"antigravity_active_pgids {len(self._active_pgids)}",
+            "# HELP antigravity_default_session_active Whether default conversation has an active /ask (1=yes, 0=no).",
+            "# TYPE antigravity_default_session_active gauge",
+            f"antigravity_default_session_active {default_busy}",
             "# HELP antigravity_in_flight_requests Active in-flight HTTP requests.",
             "# TYPE antigravity_in_flight_requests gauge",
             f"antigravity_in_flight_requests {self._in_flight}",
@@ -141,6 +288,10 @@ class AntigravityServiceServer:
         return str(bound_host), self.port
 
     async def stop(self) -> None:
+        pgids = list(self._active_pgids)
+        self._active_pgids.clear()
+        for pgid in pgids:
+            terminate_pgid(pgid)
         server, self._server = self._server, None
         if server is not None:
             server.close()
@@ -201,6 +352,8 @@ class AntigravityServiceServer:
             if ":" in line:
                 k, v = line.split(":", 1)
                 headers[k.strip().lower()] = v.strip()
+        if "transfer-encoding" in headers:
+            raise _UnsupportedEncodingError("Transfer-Encoding is not supported")
         length = 0
         if "content-length" in headers:
             try:
@@ -248,7 +401,18 @@ class AntigravityServiceServer:
         err_note = ""
         self._in_flight += 1
         try:
-            req = await self._read_request(reader)
+            try:
+                req = await self._read_request(reader)
+            except _UnsupportedEncodingError as e:
+                status_code = 501
+                err_note = str(e)
+                await self._send_json(
+                    writer,
+                    501,
+                    "Not Implemented",
+                    {"ok": False, "code": "unsupported_encoding", "error": err_note},
+                )
+                return
             if req is None:
                 status_code = 400
                 err_note = "bad request"
@@ -270,15 +434,27 @@ class AntigravityServiceServer:
                 return
 
             if method == "GET" and path == "/health":
-                st = self._status_adapter.connection_status()
-                st["conversation_id"] = self.default_conversation_id
-                st["active_asks"] = self._active_asks
-                st["max_concurrent_requests"] = self.max_concurrent_requests
-                st["saturated"] = self._active_asks >= self.max_concurrent_requests
-                st["rejected_total"] = self._rejected_total
+                # Liveness stays 200 even when upstream quota/failures mark degraded=True,
+                # avoiding Docker restart loops. Orchestrators/monitors should poll /ready.
+                st = self._status_payload()
                 status_code = 200
                 await self._send_json(
                     writer, 200, "OK", {"ok": True, "service": "antigravity", **st}
+                )
+                return
+
+            if method == "GET" and path == "/ready":
+                st = self._status_payload()
+                cli_ok = bool(st.get("cli_available"))
+                ready = cli_ok and not self.is_degraded
+                reason = "ok" if ready else ("cli_unavailable" if not cli_ok else "degraded")
+                status_code = 200 if ready else 503
+                http_reason = "OK" if ready else "Service Unavailable"
+                await self._send_json(
+                    writer,
+                    status_code,
+                    http_reason,
+                    {"ok": ready, "ready": ready, "reason": reason, "service": "antigravity", **st},
                 )
                 return
 
@@ -289,9 +465,12 @@ class AntigravityServiceServer:
                 return
 
             if method == "POST" and path == "/reset":
+                self._session_epoch += 1
                 self.default_conversation_id = ""
                 status_code = 200
-                await self._send_json(writer, 200, "OK", {"ok": True})
+                await self._send_json(
+                    writer, 200, "OK", {"ok": True, "session_epoch": self._session_epoch}
+                )
                 return
 
             if method != "POST" or path != "/ask":
@@ -302,22 +481,39 @@ class AntigravityServiceServer:
 
             try:
                 data = json.loads(body.decode("utf-8")) if body else {}
-            except (UnicodeDecodeError, json.JSONDecodeError):
+            except (UnicodeDecodeError, json.JSONDecodeError, RecursionError):
                 status_code = 400
                 err_note = "invalid json"
-                await self._send_json(writer, 400, "Bad Request", {"ok": False, "error": "invalid json"})
+                await self._send_json(
+                    writer,
+                    400,
+                    "Bad Request",
+                    {"ok": False, "code": "invalid_json", "error": "invalid json"},
+                )
                 return
             if not isinstance(data, dict):
                 status_code = 400
                 err_note = "json object required"
-                await self._send_json(writer, 400, "Bad Request", {"ok": False, "error": "json object required"})
+                await self._send_json(
+                    writer, 400, "Bad Request", {"ok": False, "error": "json object required"}
+                )
                 return
-            prompt = str(data.get("prompt") or "").strip()
-            prompt_len = len(prompt)
-            if not prompt:
-                status_code = 400
-                err_note = "prompt is required"
-                await self._send_json(writer, 400, "Bad Request", {"ok": False, "error": "prompt is required"})
+
+            raw_prompt = data.get("prompt")
+            prompt_text = "" if raw_prompt is None else str(raw_prompt)
+            prompt_len = len(prompt_text)
+            try:
+                prompt = validate_prompt(prompt_text)
+            except PromptValidationError as e:
+                status_code = e.status_code
+                http_reason = "Payload Too Large" if status_code == 413 else "Bad Request"
+                err_note = str(e)
+                await self._send_json(
+                    writer,
+                    status_code,
+                    http_reason,
+                    {"ok": False, "code": e.code, "error": err_note},
+                )
                 return
 
             # Bounded concurrency: fast-fail HTTP 429 instead of queuing into a 120s timeout cliff.
@@ -343,6 +539,28 @@ class AntigravityServiceServer:
             model = str(data.get("model") or self.default_model).strip()
             fmt = _normalize_output_format(data.get("output_format"), self.output_format)
             has_conv_key = "conversation_id" in data
+            is_default_session = not has_conv_key
+
+            # Fast-fail concurrent omitted-key requests instead of racing on default_conversation_id.
+            if is_default_session and self._default_session_active:
+                status_code = 409
+                err_note = "default session busy"
+                await self._send_json(
+                    writer,
+                    409,
+                    "Conflict",
+                    {
+                        "ok": False,
+                        "code": "session_busy",
+                        "error": (
+                            "default conversation already has an active request; "
+                            "retry or pass an explicit conversation_id"
+                        ),
+                    },
+                )
+                return
+
+            req_epoch = self._session_epoch
             conv_id = (
                 str(data.get("conversation_id") or "").strip()
                 if has_conv_key
@@ -353,16 +571,32 @@ class AntigravityServiceServer:
                 timeout_s=self.timeout_s,
                 model=model,
                 output_format=fmt,
+                on_spawn=self._active_pgids.add,
+                on_exit=self._active_pgids.discard,
             )
             adapter.conversation_id = conv_id
             self._active_asks += 1
+            if is_default_session:
+                self._default_session_active = True
             try:
                 async with self._ask_sem:
                     reply = await asyncio.wait_for(
                         adapter.ask(prompt),
                         timeout=self.timeout_s + 2.0,
                     )
+            except PromptValidationError as e:
+                status_code = e.status_code
+                http_reason = "Payload Too Large" if status_code == 413 else "Bad Request"
+                err_note = str(e)
+                await self._send_json(
+                    writer,
+                    status_code,
+                    http_reason,
+                    {"ok": False, "code": e.code, "error": err_note},
+                )
+                return
             except TimeoutError:
+                self._record_upstream_failure("timeout")
                 status_code = 504
                 err_note = f"timeout after {self.timeout_s:.0f}s"
                 await self._send_json(
@@ -377,6 +611,7 @@ class AntigravityServiceServer:
                 )
                 return
             except AgentUnavailableError as e:
+                self._record_upstream_failure("unavailable")
                 status_code = 503
                 err_note = str(e)
                 await self._send_json(
@@ -387,6 +622,7 @@ class AntigravityServiceServer:
                 )
                 return
             except Exception as e:
+                self._record_upstream_failure("agent_error")
                 status_code = 502
                 err_note = str(e)[:400]
                 await self._send_json(
@@ -398,10 +634,13 @@ class AntigravityServiceServer:
                 return
             finally:
                 self._active_asks -= 1
+                if is_default_session:
+                    self._default_session_active = False
 
-            # Only update default_conversation_id when caller omitted conversation_id,
-            # so explicit {"conversation_id": ""} never leaks into other callers' sessions.
-            if not has_conv_key and adapter.conversation_id:
+            self._record_upstream_success()
+            # Only update default_conversation_id when caller omitted conversation_id
+            # AND no /reset happened while this request was in flight.
+            if is_default_session and req_epoch == self._session_epoch and adapter.conversation_id:
                 self.default_conversation_id = adapter.conversation_id
             last = adapter.last_result
             status_code = 200
@@ -430,35 +669,16 @@ class AntigravityServiceServer:
 
 
 async def serve_from_env() -> int:
-    host = os.environ.get("ANTIGRAVITY_SERVICE_HOST", "0.0.0.0").strip() or "0.0.0.0"
-    port = int(os.environ.get("ANTIGRAVITY_SERVICE_PORT", "8780"))
-    workdir = os.environ.get("ANTIGRAVITY_WORKDIR", "/workspace").strip()
-    if workdir and not os.path.isdir(workdir):
-        workdir = ""
-    timeout_s = float(os.environ.get("ANTIGRAVITY_TIMEOUT_S", "120"))
-    default_model = os.environ.get("ANTIGRAVITY_MODEL", "").strip()
-    output_format = _normalize_output_format(
-        os.environ.get("ANTIGRAVITY_OUTPUT_FORMAT", "json"), "json"
-    )
-    token = os.environ.get("ANTIGRAVITY_SERVICE_TOKEN", "").strip()
-    max_concurrent = int(os.environ.get("ANTIGRAVITY_MAX_CONCURRENT", "8"))
-
-    srv = AntigravityServiceServer(
-        host=host,
-        port=port,
-        workdir=workdir,
-        timeout_s=timeout_s,
-        default_model=default_model,
-        output_format=output_format,
-        token=token,
-        max_concurrent_requests=max_concurrent,
-    )
+    cfg = parse_service_config_from_env()
+    workdir = cfg["workdir"]
+    srv = AntigravityServiceServer(**cfg)
     bound_host, bound_port = await srv.start()
     st = srv._status_adapter.connection_status()
     print(
         f"[antigravity-service] listening at http://{bound_host}:{bound_port} "
         f"(cli={st['active_path']}, workdir={workdir or 'default'}, "
-        f"max_concurrent={srv.max_concurrent_requests})",
+        f"max_concurrent={srv.max_concurrent_requests}, "
+        f"degraded_threshold={srv.degraded_threshold})",
         flush=True,
     )
 
@@ -479,6 +699,9 @@ async def serve_from_env() -> int:
 def main() -> int:
     try:
         return asyncio.run(serve_from_env())
+    except ValueError as e:
+        print(f"[antigravity-service] invalid configuration: {e}", flush=True)
+        return 2
     except KeyboardInterrupt:
         return 130
 
