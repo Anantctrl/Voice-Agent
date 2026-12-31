@@ -130,6 +130,20 @@ services:
     networks:
       - voice-net
 
+  solver:
+    build:
+      context: .
+      dockerfile: Dockerfile.solver
+    container_name: voice-agent-solver
+    profiles: ["solver"]
+    environment:
+      PYTHONUNBUFFERED: "1"
+      PYTHONDONTWRITEBYTECODE: "1"
+    network_mode: "none"
+    read_only: true
+    tmpfs:
+      - /tmp
+
 networks:
   voice-net:
     driver: bridge

@@ -1,0 +1,96 @@
+{
+  "platform": "linux",
+  "python": "3.11.18",
+  "container": "voice-agent-solver (Dockerfile.solver, network_mode=none, read_only=true)",
+  "problem_2_approaches": {
+    "A1_legacy_rc_and_empty": {
+      "false_successes": 5,
+      "false_failures": 0,
+      "error_detail_kept": "0/5",
+      "avg_overhead_us": 5.1
+    },
+    "A2_rc_only": {
+      "false_successes": 3,
+      "false_failures": 0,
+      "error_detail_kept": "2/5",
+      "avg_overhead_us": 4.4
+    },
+    "A3_rc_plus_allowlist_strict": {
+      "false_successes": 0,
+      "false_failures": 0,
+      "error_detail_kept": "5/5",
+      "avg_overhead_us": 4.4
+    }
+  },
+  "problem_4_approaches": {
+    "B1_direct_kill_only": {
+      "timed_out": true,
+      "timeout_return_ms": 1355.1,
+      "grandchild_survived_timeout": true,
+      "healthy_helper_killed_on_rc0": false
+    },
+    "B2_pgid_on_error_only": {
+      "timed_out": true,
+      "timeout_return_ms": 357.0,
+      "grandchild_survived_timeout": false,
+      "healthy_helper_killed_on_rc0": false
+    },
+    "B3_always_kill_pgid": {
+      "timed_out": true,
+      "timeout_return_ms": 355.8,
+      "grandchild_survived_timeout": false,
+      "healthy_helper_killed_on_rc0": true
+    }
+  },
+  "problem_5_approaches": {
+    "C1_no_epoch_no_lock": {
+      "second_caller_ms": 50.5,
+      "second_caller_status": 200,
+      "reset_resurrected": true,
+      "race_overwrite": true,
+      "explicit_id_blocked": false
+    },
+    "C2_epoch_plus_lock_wait": {
+      "second_caller_ms": 301.0,
+      "second_caller_status": 200,
+      "reset_resurrected": false,
+      "race_overwrite": false,
+      "explicit_id_blocked": false
+    },
+    "C3_epoch_plus_409_fast_fail": {
+      "second_caller_ms": 5.2,
+      "second_caller_status": 409,
+      "reset_resurrected": false,
+      "race_overwrite": false,
+      "explicit_id_blocked": false
+    }
+  },
+  "synced_checks": {
+    "problem_3": {
+      "nul_status": 400,
+      "nul_code": "invalid_prompt",
+      "oversized_status": 413,
+      "oversized_code": "prompt_too_long",
+      "local_validate_blocked": true
+    },
+    "problem_6": {
+      "ready_after_client_4xx_501": 200,
+      "consecutive_failures_after_client_errs": 0,
+      "health_status_when_degraded": 200,
+      "health_degraded_flag": true,
+      "ready_when_degraded": 503,
+      "ask_recovery_status": 200,
+      "ready_after_recovery": 200
+    },
+    "problem_7": {
+      "deep_json_status": 400,
+      "chunked_status": 501,
+      "bad_env_rejected": true
+    }
+  },
+  "selected_for_voice_ai": {
+    "problem_2": "A3_rc_plus_allowlist_strict",
+    "problem_4": "B2_pgid_on_error_only",
+    "problem_5": "C3_epoch_plus_409_fast_fail"
+  }
+}
